@@ -392,6 +392,17 @@ ui <- fluidPage(
       .nav-tabs > li:nth-child(3).active > a:hover,
       .nav-tabs > li:nth-child(3).active > a:focus { color: #23864C; background-color: rgba(46, 169, 97, 0.18); border-color: rgba(46, 169, 97, 0.35); }
 
+      /* Tab 1: space between Getting started sections; tab-colored lead lines for steps 1 and 2 */
+      .getting-started > li { margin-bottom: 14px; }
+      .lead-tab2 { color: #8E44AD; }
+      .lead-tab3 { color: #23864C; font-weight: 700; }
+
+      /* Tab 1: partial-width divider between Further information sections */
+      hr.section-divider { width: 40%; margin: 18px 0 14px 0; border-top: 1px solid #d6d6d6; }
+
+      /* Tab 3: note next to the Apply button */
+      .apply-hint { margin: 0 8px 0 6px; font-size: 0.9em; color: #23864C; font-style: italic; }
+
       /* Step headings on Tab 2 */
       .step-heading { color: #0072B2; font-weight: 700; }
 
@@ -517,14 +528,14 @@ ui <- fluidPage(
 
       h3("Getting started"),
       p("See further details for each step in the 'Further information' section below."),
-      tags$ol(
-        tags$li("Switch to Tab 2 (Load & map data).",
+      tags$ol(class = "getting-started",
+        tags$li(span(class = "lead-tab2", "After reading the instructions, switch to Tab 2 (Load & map data)."),
           tags$ol(type = "a",
             tags$li("Upload a .csv file (or load the demo dataset)."),
             tags$li("Select your data format: long (one row per measurement) or semi-wide (one row per visit)."),
             tags$li("Map your data to the required data elements.")
           )),
-        tags$li("Switch to Tab 3 (Explore availability).",
+        tags$li(span(class = "lead-tab3", "Switch to Tab 3 (Explore availability)."),
           tags$ol(type = "a",
             tags$li("Select which measurement types a counted visit is required to have."),
             tags$li("Adjust age display settings."),
@@ -563,6 +574,7 @@ ui <- fluidPage(
       h4("Visits"),
       p("By default, visit age is used as an identifier of a single visit, so there is a maximum of one visit per day. (Note: fractional ages such as 400.25 and 400.75 are considered the same day.) A visit can have multiple measurements for a given measurement type. If a visit ID is specified, multiple visits per day can be counted. A visit is counted only if it has every measurement type checked under 'Required to have'. Blank, N/A, zero and negative measurements are not counted."),
 
+      hr(class = "section-divider"),
       h4("Filters"),
       p("To apply filters, you must first enter and configure each desired filter. Entered filters will receive a letter. A filter is enabled unless its type is set to 'Disable filter'. By default, all enabled filters will be combined with AND. You can modify this in the expression box using Boolean combinations with AND, OR, NOT, and parentheses. NOT is applied before AND, and AND before OR. An explicit expression must refer to enabled filters only; filters it leaves out are not used."),
       p("Range filters include both endpoints. Missing values do not satisfy a range or categorical filter. To also keep rows where the variable is missing, add a Missing Only filter on the same variable and combine the two with OR (for example, A OR B). This works for both range and categorical filters. NOT reverses the filter result, so NOT keeps rows where that filter's variable is missing, unless another filter joined by AND excludes them."),
@@ -572,9 +584,11 @@ ui <- fluidPage(
       tags$b("Example 2"),
       p("Children under 5 years with a chronic condition, counting only measurements marked Include, at visits that are not acute. Filter A = age_years from 0 to 5; filter B = chronic_condition, value yes; filter C = bin_exclude, value Include; filter D = visit_type, value acute. Expression: A AND B AND C AND NOT D. NOT D also keeps rows where visit_type is missing."),
 
+      hr(class = "section-divider"),
       h4("Stratifiers"),
       p("The primary stratifier splits the histogram and the availability summary. Secondary stratifiers (up to 2) affect only the multi-stratified table. Use categorical/binary for discrete groups, including two-level variables. A continuous stratifier needs a cutpoint. The histogram can show up to 8 groups. Stratifiers should have one value per visit; if a value differs within a visit, the value from the visit's first row in the file is used."),
 
+      hr(class = "section-divider"),
       h4("Preparing a CSV file"),
       p("For help getting your data into CSV format, see ",
         tags$a(href = "https://growthcleanr.org/articles/csv-format.html", target = "_blank",
@@ -749,6 +763,7 @@ ui <- fluidPage(
             "Apply all settings below",
             class = "btn-primary"
           ),
+          span(class = "apply-hint", "Click after any changes"),
 
           actionButton(
             "reset_all",
