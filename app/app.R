@@ -2331,7 +2331,9 @@ server <- function(input, output, session) {
       months = " (Months)",
       years = " (Years)"
     ))
-    
+    # Divisor from age in days to the chosen unit (same constants as age_months / age_years above)
+    age_div <- switch(unit, days = 1, months = 30.4375, 365.25)
+
     d <- visit_records()
     
     validate(
@@ -2348,11 +2350,7 @@ server <- function(input, output, session) {
         
         d %>%
           transmute(
-            age_plot = case_when(
-              unit == "days" ~ agedays,
-              unit == "months" ~ agedays / 30.4375,
-              TRUE ~ agedays / 365.25
-            )
+            age_plot = agedays / age_div
           )
         
       } else {
@@ -2360,11 +2358,7 @@ server <- function(input, output, session) {
         d %>%
           distinct(subjid, visit_id, .keep_all = TRUE) %>%
           transmute(
-            age_plot = case_when(
-              unit == "days" ~ agedays,
-              unit == "months" ~ agedays / 30.4375,
-              TRUE ~ agedays / 365.25
-            )
+            age_plot = agedays / age_div
           )
         
       }
@@ -2398,11 +2392,7 @@ server <- function(input, output, session) {
       d %>%
         filter(!is.na(.strat_group)) %>%
         transmute(
-          age_plot = case_when(
-            unit == "days" ~ agedays,
-            unit == "months" ~ agedays / 30.4375,
-            TRUE ~ agedays / 365.25
-          ),
+          age_plot = agedays / age_div,
           group = .strat_group
         )
       
@@ -2412,11 +2402,7 @@ server <- function(input, output, session) {
         distinct(subjid, visit_id, .keep_all = TRUE) %>%
         filter(!is.na(.strat_group)) %>%
         transmute(
-          age_plot = case_when(
-            unit == "days" ~ agedays,
-            unit == "months" ~ agedays / 30.4375,
-            TRUE ~ agedays / 365.25
-          ),
+          age_plot = agedays / age_div,
           group = .strat_group
         )
       
