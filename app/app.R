@@ -394,7 +394,7 @@ ui <- fluidPage(
 
       /* Tab 1: space between Getting started sections; tab-colored lead lines for steps 1 and 2 */
       .getting-started > li { margin-bottom: 14px; }
-      .lead-tab2 { color: #8E44AD; }
+      .lead-tab2 { color: #8E44AD; font-weight: 700; }
       .lead-tab3 { color: #23864C; font-weight: 700; }
 
       /* Tab 1: partial-width divider between Further information sections */
