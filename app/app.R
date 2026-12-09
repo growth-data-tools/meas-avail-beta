@@ -374,9 +374,9 @@ ui <- fluidPage(
         color: #666666;
       }
 
-      /* Each tab has its own growthcleanr color (orange, navy, green as on growthcleanr.org): tinted background + colored text; the active tab is stronger */
+      /* Each tab has its own growthcleanr color (orange, navy, green as on growthcleanr.org): tinted background + colored text; the active tab is stronger. Tab 1 text uses a darker orange (#A8470F) for readable contrast; its tint uses #F1772F */
       .nav-tabs > li > a { font-weight: 600; }
-      .nav-tabs > li:nth-child(1) > a { color: #F1772F; background-color: rgba(241, 119, 47, 0.06); }
+      .nav-tabs > li:nth-child(1) > a { color: #A8470F; background-color: rgba(241, 119, 47, 0.06); }
       .nav-tabs > li:nth-child(2) > a { color: #2D5DA0; background-color: rgba(45, 93, 160, 0.06); }
       .nav-tabs > li:nth-child(3) > a { color: #197D45; background-color: rgba(25, 125, 69, 0.06); }
       .nav-tabs > li:nth-child(1) > a:hover { background-color: rgba(241, 119, 47, 0.12); }
@@ -384,7 +384,7 @@ ui <- fluidPage(
       .nav-tabs > li:nth-child(3) > a:hover { background-color: rgba(25, 125, 69, 0.12); }
       .nav-tabs > li:nth-child(1).active > a,
       .nav-tabs > li:nth-child(1).active > a:hover,
-      .nav-tabs > li:nth-child(1).active > a:focus { color: #F1772F; background-color: rgba(241, 119, 47, 0.18); border-color: rgba(241, 119, 47, 0.35); }
+      .nav-tabs > li:nth-child(1).active > a:focus { color: #A8470F; background-color: rgba(241, 119, 47, 0.18); border-color: rgba(241, 119, 47, 0.35); }
       .nav-tabs > li:nth-child(2).active > a,
       .nav-tabs > li:nth-child(2).active > a:hover,
       .nav-tabs > li:nth-child(2).active > a:focus { color: #2D5DA0; background-color: rgba(45, 93, 160, 0.18); border-color: rgba(45, 93, 160, 0.35); }
