@@ -374,34 +374,34 @@ ui <- fluidPage(
         color: #666666;
       }
 
-      /* Each tab has its own color: tinted background + colored text; the active tab is stronger */
+      /* Each tab has its own growthcleanr color (orange, navy, green as on growthcleanr.org): tinted background + colored text; the active tab is stronger */
       .nav-tabs > li > a { font-weight: 600; }
-      .nav-tabs > li:nth-child(1) > a { color: #0072B2; background-color: rgba(0, 114, 178, 0.06); }
-      .nav-tabs > li:nth-child(2) > a { color: #8E44AD; background-color: rgba(163, 90, 189, 0.06); }
-      .nav-tabs > li:nth-child(3) > a { color: #23864C; background-color: rgba(46, 169, 97, 0.06); }
-      .nav-tabs > li:nth-child(1) > a:hover { background-color: rgba(0, 114, 178, 0.12); }
-      .nav-tabs > li:nth-child(2) > a:hover { background-color: rgba(163, 90, 189, 0.12); }
-      .nav-tabs > li:nth-child(3) > a:hover { background-color: rgba(46, 169, 97, 0.12); }
+      .nav-tabs > li:nth-child(1) > a { color: #F1772F; background-color: rgba(241, 119, 47, 0.06); }
+      .nav-tabs > li:nth-child(2) > a { color: #2D5DA0; background-color: rgba(45, 93, 160, 0.06); }
+      .nav-tabs > li:nth-child(3) > a { color: #197D45; background-color: rgba(25, 125, 69, 0.06); }
+      .nav-tabs > li:nth-child(1) > a:hover { background-color: rgba(241, 119, 47, 0.12); }
+      .nav-tabs > li:nth-child(2) > a:hover { background-color: rgba(45, 93, 160, 0.12); }
+      .nav-tabs > li:nth-child(3) > a:hover { background-color: rgba(25, 125, 69, 0.12); }
       .nav-tabs > li:nth-child(1).active > a,
       .nav-tabs > li:nth-child(1).active > a:hover,
-      .nav-tabs > li:nth-child(1).active > a:focus { color: #0072B2; background-color: rgba(0, 114, 178, 0.18); border-color: rgba(0, 114, 178, 0.35); }
+      .nav-tabs > li:nth-child(1).active > a:focus { color: #F1772F; background-color: rgba(241, 119, 47, 0.18); border-color: rgba(241, 119, 47, 0.35); }
       .nav-tabs > li:nth-child(2).active > a,
       .nav-tabs > li:nth-child(2).active > a:hover,
-      .nav-tabs > li:nth-child(2).active > a:focus { color: #8E44AD; background-color: rgba(163, 90, 189, 0.18); border-color: rgba(163, 90, 189, 0.35); }
+      .nav-tabs > li:nth-child(2).active > a:focus { color: #2D5DA0; background-color: rgba(45, 93, 160, 0.18); border-color: rgba(45, 93, 160, 0.35); }
       .nav-tabs > li:nth-child(3).active > a,
       .nav-tabs > li:nth-child(3).active > a:hover,
-      .nav-tabs > li:nth-child(3).active > a:focus { color: #23864C; background-color: rgba(46, 169, 97, 0.18); border-color: rgba(46, 169, 97, 0.35); }
+      .nav-tabs > li:nth-child(3).active > a:focus { color: #197D45; background-color: rgba(25, 125, 69, 0.18); border-color: rgba(25, 125, 69, 0.35); }
 
       /* Tab 1: space between Getting started sections; tab-colored lead lines for steps 1 and 2 */
       .getting-started > li { margin-bottom: 14px; }
-      .lead-tab2 { color: #8E44AD; font-weight: 700; }
-      .lead-tab3 { color: #23864C; font-weight: 700; }
+      .lead-tab2 { color: #2D5DA0; font-weight: 700; }
+      .lead-tab3 { color: #197D45; font-weight: 700; }
 
       /* Tab 1: partial-width divider between Further information sections */
       hr.section-divider { width: 40%; margin: 18px 0 14px 0; border-top: 1px solid #d6d6d6; }
 
       /* Tab 3: note next to the Apply button */
-      .apply-hint { margin: 0 8px 0 6px; font-size: 0.9em; color: #23864C; font-style: italic; }
+      .apply-hint { margin: 0 8px 0 6px; font-size: 0.9em; color: #197D45; font-style: italic; }
 
       /* Step headings on Tab 2 */
       .step-heading { color: #0072B2; font-weight: 700; }
@@ -471,12 +471,13 @@ ui <- fluidPage(
         background-color: rgba(163, 90, 189, 0.10);
       }
 
-      /* Next-step pointer at the bottom of a step */
+      /* Next-step pointer at the bottom of a step; colored like the tab it points to */
       .next-step {
         margin-top: 15px;
         font-weight: 600;
-        color: #2EA961;
       }
+      .next-step-tab2 { color: #2D5DA0; }
+      .next-step-tab3 { color: #197D45; }
 
       /* Numbered steps in the Tab 3 sidebar (hover for details) */
       .sidebar-step {
@@ -565,7 +566,7 @@ ui <- fluidPage(
             tags$li("'Export Summary Table' saves an Excel file with sheets for Visit Summary, Visits per Patient and Multi-Stratified, plus a Metadata sheet. The Metadata sheet lists the filename, filter expression, filter definitions, primary and secondary stratifiers, and required measurement types.")
           ))
       ),
-      div(class = "next-step", "Next: click on Tab 2 above."),
+      div(class = "next-step next-step-tab2", "Next: click on Tab 2 above."),
 
       hr(),
 
@@ -744,7 +745,7 @@ ui <- fluidPage(
         "Apply Mapping",
         class = "btn-primary"
       ),
-      helpText("After mapping is applied, Tab 3 opens automatically.")
+      div(class = "next-step next-step-tab3", "After mapping is applied, Tab 3 opens automatically.")
     ),
 
     # =============== TAB 3: Explore availability ===============
