@@ -477,7 +477,7 @@ set_visit_value <- function(d, q, col) {
 
 
 
-# Tab 1: link from a Getting started step to its Further information block (opens the block; see the script in ui)
+# Tab 1: link from a How to use step to its Further information block (opens the block; see the script in ui)
 info_link <- function(id, text = "Additional info") tags$a(href = paste0("#", id), class = "info-link", text)
 
 # Tab 1: a collapsed Further information block; `tab` ("tab2" or "tab3") colors the title like the tab it is about
@@ -542,7 +542,7 @@ ui <- fluidPage(
       .nav-tabs > li:nth-child(3).active > a:hover,
       .nav-tabs > li:nth-child(3).active > a:focus { color: #197D45; background-color: rgba(25, 125, 69, 0.18); border-color: rgba(25, 125, 69, 0.35); }
 
-      /* Tab 1: space between Getting started sections; tab-colored lead lines for steps 1 and 2 */
+      /* Tab 1: space between How to use sections; tab-colored lead lines for steps 1 and 2 */
       .getting-started > li { margin-bottom: 14px; }
       .lead-tab2 { color: #2D5DA0; font-weight: 700; }
       .lead-tab3 { color: #197D45; font-weight: 700; }
@@ -705,7 +705,10 @@ ui <- fluidPage(
 
       br(),
 
-      h3("Getting started"),
+      h3("What the app does"),
+      p("CoAvail is an interactive application for evaluating data availability for research using EHR data, to support feasibility assessment and study design. Analyses often require the co-availability of multiple measurements, whether on the same day, at the same visit, or across a multi-day visit. This app provides a way to visualize and tabulate the number of patients and visits with all required measurements available, with options to filter and stratify."),
+
+      h3("How to use"),
       tags$ol(class = "getting-started",
         tags$li(span(class = "lead-tab2", "After reading the instructions, switch to Tab 2 (Load & map data)."),
           tags$ol(type = "a",
