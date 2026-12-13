@@ -1,12 +1,9 @@
 library(shiny)
-library(readr)
 library(dplyr)
 library(ggplot2)
 library(DT)
 library(scales)
 library(openxlsx)
-
-# write.csv(growthcleanr::syngrowth, "../data/syngrowth.csv")
 
 options(shiny.maxRequestSize = 2 * 1024^3) # 2 GB
 
@@ -121,17 +118,102 @@ summary_str <- function(x) {
   
 }
 
-measure_labels <- c(
-  WEIGHTKG = "Weight",
-  HEIGHTCM = "Height",
-  HEADCM = "Head Circumference"
-)
+# ---- Measurement slots ----
+# Up to 5 measurement types. Each slot has a code (the measurement type value in long data, or the column name in
+# semi-wide data), a label, and a "counts as present" mode. After mapping, every row carries the internal columns
+# .meastype (slot id "m1"-"m5", NA for rows of no slot), .value (the value as read) and .present (counts as present).
+n_slots <- 5L
+slot_ids <- paste0("m", seq_len(n_slots))
+slot_filter_cols <- setNames(slot_ids, paste0(slot_ids, "_filter"))  # m1_filter -> m1, ...
+internal_cols <- c(".meastype", ".value", ".present")
+default_slot_codes <- c("WEIGHTKG", "HEIGHTCM", "", "", "")           # growthcleanr format by default
+default_slot_labels <- c("Weight", "Height", "", "", "")
+present_modes <- c("Positive numbers only" = "positive",
+                   "Any number, including 0 and negative" = "number",
+                   "Any non-blank value, including text" = "any")
+present_mode_text <- c(positive = "positive numbers only", number = "any number", any = "any non-blank value")
+# Text that counts as missing for "any non-blank value" slots (case and surrounding spaces ignored)
+missing_tokens <- c("", "na", "n/a", ".", "null", "missing")
+
+# Active slots as a data frame (id, code, label, mode): slots with a code only. A blank label falls back to the code.
+make_slots <- function(codes, labels = NULL, modes = NULL) {
+  codes <- trimws(as.character(codes))
+  codes[is.na(codes)] <- ""
+  k <- length(codes)
+  labels <- trimws(as.character(labels %||% rep("", k)))
+  labels[is.na(labels) | !nzchar(labels)] <- codes[is.na(labels) | !nzchar(labels)]
+  modes <- as.character(modes %||% rep("positive", k))
+  modes[is.na(modes) | !modes %in% present_modes] <- "positive"
+  s <- data.frame(id = slot_ids[seq_len(k)], code = codes, label = labels, mode = modes, stringsAsFactors = FALSE)
+  s[nzchar(s$code), , drop = FALSE]
+}
+
+# Text values with missing tokens set to NA
+clean_text <- function(x) {
+  s <- trimws(as.character(x))
+  s[is.na(s) | tolower(s) %in% missing_tokens] <- NA
+  s
+}
+
+# Does each value count as present under `mode`? Numeric modes still require a number.
+value_present <- function(x, mode) {
+  if (mode == "any") return(!is.na(clean_text(x)))
+  v <- if (is.numeric(x)) x else suppressWarnings(as.numeric(trimws(as.character(x))))
+  if (mode == "number") is.finite(v) else is.finite(v) & v > 0
+}
+
+# Add .meastype, .value and .present. Long: rows are matched to slots by the measurement type column.
+# Semi-wide: the slot columns are stacked into rows (text if any slot column is text).
+map_measures <- function(d, format, slots, type_col = NULL, value_col = NULL) {
+  if (format == "long") {
+    d$.meastype <- slots$id[match(as.character(d[[type_col]]), slots$code)]
+    d$.value <- d[[value_col]]
+  } else {
+    # One block of rows per slot column, then ordered by original row, then slot (base R + data.table; no tidyr)
+    cols <- slots$code
+    as_text <- !all(vapply(cols, function(cc) is.numeric(d[[cc]]), logical(1)))
+    d <- as.data.frame(d)
+    rest <- d[setdiff(names(d), cols)]
+    n <- nrow(d)
+    blocks <- lapply(seq_along(cols), function(k) {
+      b <- rest
+      b$.meastype <- rep(slots$id[k], n)
+      b$.value <- if (as_text) as.character(d[[cols[k]]]) else d[[cols[k]]]
+      b$.row <- seq_len(n)
+      b$.slot <- rep(k, n)
+      b
+    })
+    d <- as.data.frame(data.table::rbindlist(blocks))
+    d <- d[order(d$.row, d$.slot), setdiff(names(d), c(".row", ".slot")), drop = FALSE]
+    rownames(d) <- NULL
+  }
+  d$.present <- FALSE
+  for (k in seq_len(nrow(slots))) {
+    rows <- which(d$.meastype == slots$id[k])
+    d$.present[rows] <- value_present(d$.value[rows], slots$mode[k])
+  }
+  d
+}
+
+# Labels for slot ids, from the mapped slots (falls back to the id)
+slot_label <- function(ids, slots) {
+  lab <- if (is.null(slots)) character(0) else setNames(slots$label, slots$id)
+  out <- unname(lab[ids])
+  out[is.na(out)] <- ids[is.na(out)]
+  out
+}
 
 # "Weight + Height" etc.: the measures required at each visit. Shown once in table headings, the Excel title rows
-# and Metadata, not as a column (decided 2026-12-04).
-required_label <- function(params) {
+# and Metadata, not as a column.
+required_label <- function(params, slots = NULL) {
   if (!length(params)) return("None")
-  paste(measure_labels[params], collapse = " + ")
+  paste(slot_label(params, slots), collapse = " + ")
+}
+
+# "Weight = WEIGHTKG (positive numbers only); ..." for the Metadata sheet
+slot_definitions <- function(slots) {
+  if (is.null(slots) || !nrow(slots)) return("None")
+  paste0(slots$label, " = ", slots$code, " (", present_mode_text[slots$mode], ")", collapse = "; ")
 }
 
 make_summary_table <- function(d, selected_params) {
@@ -148,14 +230,14 @@ make_summary_table <- function(d, selected_params) {
     visits_per_patient <- visit_df %>% count(subjid) %>% pull(n)
     
     data.frame(
-      Participants =
+      `Unique Patients` =
         comma(n_distinct(visit_df$subjid)),
       
       `Total Visits` =
         comma(nrow(visit_df)),
       
-      `Visits per Participant\nMedian (Q1, Q3)` = summary_str(visits_per_patient),
-      `Visits per Participant\nMin, Max` = if (length(visits_per_patient))
+      `Visits per Patient\nMedian (Q1, Q3)` = summary_str(visits_per_patient),
+      `Visits per Patient\nMin, Max` = if (length(visits_per_patient))
         paste(min(visits_per_patient), max(visits_per_patient), sep = ", ") else NA_character_,
       `Total Measurements` = comma(nrow(obs_df)),
       
@@ -168,7 +250,7 @@ make_summary_table <- function(d, selected_params) {
   # `d` always comes from qualifying_data(), so every visit in it already has
   # all of `selected_params`; no need to re-check per visit (slow on large data).
   combined_obs <- d %>%
-    filter(param %in% selected_params)
+    filter(.meastype %in% selected_params)
 
   combined_visits <- combined_obs %>%
     distinct(subjid, visit_id)
@@ -180,22 +262,34 @@ make_summary_table <- function(d, selected_params) {
   bind_rows(rows)
 }
 
-# Measurement filter columns added at mapping (decided 2026-12-08, #33b). Each holds the row's own measurement on rows
-# of its param and NA elsewhere. In apply_filters, a row of that param is judged by its own value; every other row of
-# the visit is judged by whether the visit has ANY row of that param that passes (so heights and HCs are not dropped
-# by a weight filter). Not offered as stratifiers.
-measure_filter_cols <- c(wt_filter = "WEIGHTKG", ht_filter = "HEIGHTCM", hc_filter = "HEADCM")
-
-add_measure_filter_cols <- function(d) {
-  for (col in names(measure_filter_cols))
-    d[[col]] <- ifelse(d$param == measure_filter_cols[[col]], d$measurement, NA_real_)
+# Measurement filter columns (m1_filter-m5_filter) added at mapping. Each
+# holds the row's own value on rows of its slot and NA elsewhere: a number for numeric slots, text (missing tokens as
+# NA) for "any non-blank value" slots. In apply_filters, a row of that slot is judged by its own value; every other row
+# of the visit is judged by whether the visit has ANY row of that slot that passes (so heights are not dropped by a
+# weight filter). Not offered as stratifiers.
+add_measure_filter_cols <- function(d, slots) {
+  for (k in seq_len(nrow(slots))) {
+    on_slot <- !is.na(d$.meastype) & d$.meastype == slots$id[k]
+    col <- paste0(slots$id[k], "_filter")
+    if (slots$mode[k] == "any") {
+      d[[col]] <- NA_character_
+      d[[col]][on_slot] <- clean_text(d$.value[on_slot])
+    } else {
+      d[[col]] <- NA_real_
+      d[[col]][on_slot] <- if (is.numeric(d$.value)) d$.value[on_slot] else
+        suppressWarnings(as.numeric(trimws(as.character(d$.value[on_slot]))))
+    }
+    # Values that do not count as present are blank, so filters see only counted values (e.g. a weight
+    # of 0 under "positive numbers only" does not make a visit pass m1_filter 0-10)
+    d[[col]][on_slot & !d$.present] <- NA
+  }
   d
 }
 
-# Hybrid rule for a measurement filter column: own result on that param's rows; "any passing row of that param in
+# Hybrid rule for a measurement filter column: own result on that slot's rows; "any passing row of that slot in
 # the same visit" on the other rows.
 measure_filter_keep <- function(d, keep, param_value) {
-  is_param <- d$param == param_value & !is.na(d$param)
+  is_param <- d$.meastype == param_value & !is.na(d$.meastype)
   visit_key <- paste(d$subjid, d$visit_id, sep = "\r")
   passing_visits <- unique(visit_key[is_param & keep])
   ifelse(is_param, keep, visit_key %in% passing_visits)
@@ -260,11 +354,11 @@ apply_filters <- function(d, settings, tree) {
     }
     
     keep[is.na(keep)] <- FALSE
-    if (colname %in% names(measure_filter_cols)) {
-      param_value <- measure_filter_cols[[colname]]
-      # "Missing" on other rows means the visit has no non-missing value of that param
+    if (colname %in% names(slot_filter_cols) && ".meastype" %in% names(d)) {
+      param_value <- slot_filter_cols[[colname]]
+      # "Missing" on other rows means the visit has no non-missing value of that slot
       keep <- if (filter_type == "missing")
-        !measure_filter_keep(d, !is.na(x), param_value) | (d$param == param_value & is.na(x))
+        !measure_filter_keep(d, !is.na(x), param_value) | (d$.meastype %in% param_value & is.na(x))
       else measure_filter_keep(d, keep, param_value)
     }
     filter_results[[i]] <- keep
@@ -277,14 +371,13 @@ apply_filters <- function(d, settings, tree) {
   d[final_keep, , drop = FALSE]
 }
 
-# Measurement rows for `params` (finite, > 0) at visits that have every one of `params`.
+# Measurement rows of slots `params` that count as present, at visits that have every one of `params`.
 qualifying_rows <- function(d, params) {
   if (!length(params)) return(d[0, ])
-  d <- d %>% filter(param %in% params, is.finite(measurement),
-                    measurement > 0, !is.na(subjid), !is.na(visit_id),
+  d <- d %>% filter(.meastype %in% params, .present, !is.na(subjid), !is.na(visit_id),
                     nzchar(as.character(subjid)), nzchar(visit_id))
   # distinct() + count() gives the same result as group_by() + n_distinct(), ~2x faster
-  keys <- d %>% distinct(subjid, visit_id, param) %>%
+  keys <- d %>% distinct(subjid, visit_id, .meastype) %>%
     count(subjid, visit_id, name = "n_params") %>%
     filter(n_params == length(params)) %>% select(subjid, visit_id)
   semi_join(d, keys, by = c("subjid", "visit_id"))
@@ -302,9 +395,9 @@ read_text_col <- function(path, col) {
   data.table::fread(path, select = col, colClasses = "character", na.strings = c("", "NA"))[[1]]
 }
 
-# Problems that stop Apply Mapping; NULL if none. `aliases` are the weight/height/HC parameter values (long) or
-# columns (semi-wide) picked on Tab 2.
-mapping_problem <- function(d, age_col, aliases, format) {
+# Problems that stop Apply Mapping; NULL if none. `aliases` are the active slots' measurement type values (long) or
+# columns (semi-wide) picked on Tab 2, named by label.
+mapping_problem <- function(d, age_col, aliases, format, param_col = NULL, detected = NULL) {
   bad <- unreadable_numbers(d[[age_col]])
   if (any(bad))
     return(paste0("Visit Age (Days) must be a number of days. Column '", age_col, "' has values that are not ",
@@ -316,7 +409,27 @@ mapping_problem <- function(d, age_col, aliases, format) {
     what <- paste(names(dup), collapse = " and ")
     return(if (format == "semiwide")
       paste0("The same column is mapped to ", what, ". Each measurement type needs its own column.")
-    else paste0("The same parameter value is entered for ", what, ". Each measurement type needs its own value."))
+    else paste0("The same measurement type value is entered for ", what, ". Each measurement needs its own value."))
+  }
+  dup_label <- unique(names(aliases)[duplicated(tolower(names(aliases)))])
+  if (length(dup_label))
+    return(paste0("The label '", dup_label[1], "' is used for more than one measurement. Each measurement needs its ",
+                  "own label."))
+  # Nothing mapped to a measurement: say so, and point to the format if the file looks like the other one
+  hint <- function(other) if (identical(detected, other)) paste0(" This file looks like ", if (other == "long")
+    "long format (one row per measurement); try selecting Long as the data format." else
+    "semi-wide format (one row per visit); try selecting Semi-wide as the data format.") else ""
+  if (format == "semiwide" && !any(aliases %in% names(d)))
+    return(paste0("No measurement columns are mapped. Choose at least one measurement column.", hint("long")))
+  if (format == "long" && !length(aliases))
+    return("No measurement type values are entered. Enter at least one measurement type value.")
+  if (format == "long" && !is.null(param_col)) {
+    if (!nzchar(param_col) || !param_col %in% names(d))
+      return(paste0("Choose a Measurement type column.", hint("semiwide")))
+    if (!any(as.character(d[[param_col]]) %in% aliases))
+      return(paste0("None of the measurement type values entered (", paste(aliases, collapse = ", "),
+                    ") appear in column '", param_col, "'. Check the measurement type values and the Measurement ",
+                    "type column.", hint("semiwide")))
   }
   NULL
 }
@@ -328,12 +441,49 @@ visit_id_span_note <- function(d) {
   if (!nrow(spans)) return(NULL)
   ex <- spans[1, ]
   ages <- sort(unique(d$agedays[d$subjid == ex$subjid & d$visit_id == ex$visit_id & is.finite(d$agedays)]))
-  paste0("In ", comma(n_distinct(spans$subjid)), " subject(s), one Visit ID covers more than one age (for example, ",
-         "subject ", ex$subjid, ", visit ID '", ex$visit_id, "' at ages ", paste(ages, collapse = ", "),
+  paste0("In ", comma(n_distinct(spans$subjid)), " patient(s), one Visit ID covers more than one age (for example, ",
+         "patient ", ex$subjid, ", visit ID '", ex$visit_id, "' at ages ", paste(ages, collapse = ", "),
          " days). Each of these is counted as one visit. If that is not intended, check the Visit ID column on Tab 2.")
 }
 
+# Each visit's start age: the earliest whole day among all rows with that visit ID, before filters and before the
+# required-measurement check. Visits with no finite age are left out.
+visit_start_ages <- function(d) {
+  d %>% filter(!is.na(visit_id), is.finite(agedays)) %>%
+    group_by(subjid, visit_id) %>% summarise(.visit_age = floor(min(agedays)), .groups = "drop")
+}
 
+# Message if stratifier `col` takes more than one non-missing value within any visit of `d`; NULL if none. A stratifier
+# must have one value per visit (missing values are ignored); filters may vary within a visit.
+stratifier_conflict <- function(d, col) {
+  if (is.null(col) || !col %in% names(d)) return(NULL)
+  v <- d %>% distinct(subjid, visit_id, .val = .data[[col]]) %>% filter(!is.na(.val)) %>%
+    add_count(subjid, visit_id) %>% filter(n > 1) %>% arrange(subjid, visit_id, .val)
+  if (!nrow(v)) return(NULL)
+  ex <- v %>% filter(subjid == v$subjid[1], visit_id == v$visit_id[1])
+  paste0("The stratifier '", col, "' has more than one value within a visit in ",
+         comma(nrow(distinct(v, subjid, visit_id))), " visit(s) (for example, patient ", ex$subjid[1],
+         ", visit '", ex$visit_id[1], "': ", paste(ex$.val, collapse = ", "), "). A stratifier must have one value ",
+         "per visit. Choose a different stratifier, or use this variable as a filter.")
+}
+
+# Set column `col` of the one-row-per-visit table `d` to each visit's non-missing value of `col` in the rows `q` (NA if
+# the visit has none). Assumes stratifier_conflict(q, col) is NULL.
+set_visit_value <- function(d, q, col) {
+  v <- q %>% filter(!is.na(.data[[col]])) %>% distinct(subjid, visit_id, .val = .data[[col]])
+  d[[col]] <- v$.val[match(paste(d$subjid, d$visit_id, sep = "\r"), paste(v$subjid, v$visit_id, sep = "\r"))]
+  d
+}
+
+
+
+# Tab 1: link from a Getting started step to its Further information block (opens the block; see the script in ui)
+info_link <- function(id, text = "Additional info") tags$a(href = paste0("#", id), class = "info-link", text)
+
+# Tab 1: a collapsed Further information block; `tab` ("tab2" or "tab3") colors the title like the tab it is about
+info_block <- function(id, title, tab, ...) {
+  tags$details(id = id, class = "info-block", tags$summary(span(class = paste0("lead-", tab), title)), ...)
+}
 
 ui <- fluidPage(
   
@@ -400,11 +550,29 @@ ui <- fluidPage(
       /* Tab 1: partial-width divider between Further information sections */
       hr.section-divider { width: 40%; margin: 18px 0 14px 0; border-top: 1px solid #d6d6d6; }
 
+      /* Tab 1: collapsible steps and Further information blocks */
+      details > summary { cursor: pointer; display: block; list-style: none; }
+      details > summary::-webkit-details-marker { display: none; }
+      details > summary::before { content: '\\25B8'; display: inline-block; width: 1.1em; color: #777777; }
+      details[open] > summary::before { content: '\\25BE'; }
+      details.info-block { margin: 0 0 12px 0; }
+      details.info-block > summary { font-size: 1.1em; margin-bottom: 6px; }
+      details.step-collapse > summary { margin-bottom: 4px; }
+      .info-link { font-size: 0.9em; white-space: nowrap; }
+      .next-step-button { margin-top: 10px; font-weight: 600; color: #2D5DA0; background-color: rgba(45, 93, 160, 0.08); border-color: rgba(45, 93, 160, 0.35); }
+      .next-step-button:hover { color: #2D5DA0; background-color: rgba(45, 93, 160, 0.16); }
+
       /* Tab 3: note next to the Apply button */
       .apply-hint { margin: 0 8px 0 6px; font-size: 0.9em; color: #197D45; font-style: italic; }
 
       /* Step headings on Tab 2 */
       .step-heading { color: #0072B2; font-weight: 700; }
+      .step-subheading { color: #0072B2; font-weight: 700; font-size: 1.05em; margin: 12px 0 6px 0; }
+
+      /* Measurement slot rows on Tab 2 */
+      .slot-header { margin-bottom: 4px; }
+      .slot-row .form-group { margin-bottom: 6px; }
+      .slot-name { padding-top: 7px; font-weight: 600; }
 
       /* Compact age display settings */
       .compact-settings .form-group { margin-bottom: 6px; }
@@ -424,13 +592,13 @@ ui <- fluidPage(
       }
 
       /* Apply all settings below */
-      #apply_filters {
+      #apply_filters, #apply_filters_bottom {
         background-color: rgba(46, 169, 97, 0.08);
         border-color: rgba(46, 169, 97, 0.18);
         color: #2EA961;
       }
 
-      #apply_filters:hover {
+      #apply_filters:hover, #apply_filters_bottom:hover {
         background-color: rgba(46, 169, 97, 0.14);
         border-color: rgba(46, 169, 97, 0.25);
         color: #2EA961;
@@ -487,6 +655,10 @@ ui <- fluidPage(
         text-decoration: underline dotted;
         text-underline-offset: 3px;
       }
+      .sidebar-step .help-icon { color: #2D5DA0; margin-left: 5px; }
+
+      /* Sub-label under 'Measurements required' */
+      .required-label { font-size: 0.9em; font-weight: 400; }
 
       .sidebar-indent {
         border-left: 3px solid rgba(163, 90, 189, 0.15);
@@ -511,11 +683,17 @@ ui <- fluidPage(
         border-radius: 4px;
       }
 
-    "))
+    ")),
+    # Tab 1: an 'Additional info' link opens its collapsed block and scrolls to it
+    tags$script(HTML("document.addEventListener('click', function(e) {
+      var a = e.target.closest('a.info-link'); if (!a) return; e.preventDefault();
+      var el = document.getElementById(a.getAttribute('href').slice(1));
+      if (el) { el.open = true; el.scrollIntoView({behavior: 'smooth', block: 'start'}); }
+    });"))
   ),
   
   
-  titlePanel("Growth Data Availability Explorer"),
+  titlePanel("CoAvail", windowTitle = "CoAvail"),
 
   tabsetPanel(
     id = "main_tabs",
@@ -528,73 +706,90 @@ ui <- fluidPage(
       br(),
 
       h3("Getting started"),
-      p("See further details for each step in the 'Further information' section below."),
       tags$ol(class = "getting-started",
         tags$li(span(class = "lead-tab2", "After reading the instructions, switch to Tab 2 (Load & map data)."),
           tags$ol(type = "a",
-            tags$li("Upload a .csv file (or load the demo dataset)."),
+            tags$li("Upload a .csv file (or load the demo dataset). ", info_link("info-csv")),
             tags$li("Select your data format: long (one row per measurement) or semi-wide (one row per visit)."),
-            tags$li("Map your data to the required data elements.")
+            tags$li("Map your data to the required data elements, including up to 5 measurements and, optionally, a visit ID. ",
+                    info_link("info-visits", "Additional info: visits"), " · ",
+                    info_link("info-measurements", "Additional info: measurements"))
           )),
         tags$li(span(class = "lead-tab3", "Switch to Tab 3 (Explore availability)."),
           tags$ol(type = "a",
-            tags$li("Select which measurement types a counted visit is required to have."),
-            tags$li("Adjust age display settings."),
-            tags$li("If desired, set filters and stratifiers (see #3 and #4 for more details)."),
-            tags$li("Click 'Apply all settings below', and view the histogram and table.")
+            tags$li("Select which measurement types a counted visit is required to have. ", info_link("info-required")),
+            tags$li("Adjust age (or time from event) display settings."),
+            tags$li("If desired, set filters and stratifiers (see #3, #4, and the 'Further information' section for more details)."),
+            tags$li("Click the 'Apply all settings below' button to view the histogram and tables. Click the button again after any change in settings.")
           )),
-        tags$li("Selecting filters",
+        tags$li(tags$details(class = "step-collapse",
+          tags$summary(span(class = "lead-tab3", "Selecting filters")),
           tags$ol(type = "a",
             tags$li("Add all filters you may want to combine. Each filter will be assigned a letter."),
-            tags$li("In the filter expression box, use a Boolean expression (with AND, OR, NOT, and parentheses) to assign your desired filter combination. Changes take effect when you click 'Apply all settings below'.")
-          )),
-        tags$li("Selecting stratifiers",
+            tags$li("In the filter expression box, use a Boolean expression (with AND, OR, NOT, and parentheses) to assign your desired filter combination. Changes take effect when you click 'Apply all settings below'. ", info_link("info-filters"))
+          ))),
+        tags$li(tags$details(class = "step-collapse",
+          tags$summary(span(class = "lead-tab3", "Selecting stratifiers")),
           tags$ol(type = "a",
             tags$li("You can select one primary stratifier. In the histogram, stratification will be shown as stacked bars."),
-            tags$li("You can select two additional (secondary) stratifiers. These stratifications will not show in the histogram or main table. Cross-stratified results will show in the multi-stratified table.")
-          )),
-        tags$li("Viewing information",
+            tags$li("You can select up to two secondary stratifiers. These stratifications will not show in the histogram or main table. Cross-stratified results will show in the multi-stratified table. ", info_link("info-stratifiers"))
+          ))),
+        tags$li(tags$details(class = "step-collapse",
+          tags$summary(span(class = "lead-tab3", "Viewing information")),
           tags$ol(type = "a",
-            tags$li("The histogram shows the number of visits within a given age range that have every required measurement type and meet filter criteria."),
-            tags$li("The Visit Availability Summary table shows summary statistics for visits that meet measurement and filter criteria, stratified by the primary stratifier."),
-            tags$li("The multi-stratified table shows summary statistics for visits that meet measurement and filter criteria, cross-tabulated by all combinations of the primary and secondary stratifiers."),
-            tags$li("The Overall visits per patient table shows the number (%) of participants with at least 1, 2, 3, 4 and 5 visits that meet measurement and filter criteria. Percentages are out of participants with at least one such visit. It is not stratified.")
-          )),
-        tags$li("Exporting results",
+            tags$li("The histogram shows the number of visits within a given age (or time from event) range that have every required measurement type and meet filter criteria."),
+            tags$li("The Visit Availability Summary table shows summary statistics for patients, visits, and measurements that meet measurement and filter criteria, stratified by the primary stratifier."),
+            tags$li("The Overall visits per patient table shows the number (%) of patients with at least 1, 2, 3, 4 and 5 visits that meet measurement and filter criteria. Percentages are out of patients with at least one such visit. It is not stratified."),
+            tags$li("The multi-stratified table shows cross-tabulated summary statistics for all combinations of the primary and secondary stratifiers. It appears only if at least one secondary stratifier is selected.")
+          ))),
+        tags$li(tags$details(class = "step-collapse",
+          tags$summary(span(class = "lead-tab3", "Exporting results")),
           tags$ol(type = "a",
             tags$li("'Export Histogram' saves the histogram as a PNG or JPEG file. The figure shows the primary stratifier in its title and legend, and a caption lists the required measurement types, the filter expression and the filter definitions."),
             tags$li("'Export Summary Table' saves an Excel file with sheets for Visit Summary, Visits per Patient and Multi-Stratified, plus a Metadata sheet. The Metadata sheet lists the filename, filter expression, filter definitions, primary and secondary stratifiers, and required measurement types.")
-          ))
+          )))
       ),
-      div(class = "next-step next-step-tab2", "Next: click on Tab 2 above."),
+      actionButton("go_tab2", "Next: go to Tab 2 (Load & map data)", class = "next-step-button",
+                   onclick = "window.scrollTo(0, 0);"),
 
       hr(),
 
       h3("Further information"),
 
-      h4("Visits"),
-      p("By default, visit age is used as an identifier of a single visit, so there is a maximum of one visit per day. (Note: fractional ages such as 400.25 and 400.75 are considered the same day.) A visit can have multiple measurements for a given measurement type. If a visit ID is specified, multiple visits per day can be counted. A visit is counted only if it has every measurement type checked under 'Required to have'. Blank, N/A, zero and negative measurements are not counted."),
+      info_block("info-csv", "1. Preparing a CSV file", "tab2",
+        p("For help getting your data into CSV format, see ",
+          tags$a(href = "https://growthcleanr.org/articles/csv-format.html", target = "_blank",
+                 "How to get your data into CSV format and back out again"),
+          " on the growthcleanr website.")),
 
-      hr(class = "section-divider"),
-      h4("Filters"),
-      p("To apply filters, you must first enter and configure each desired filter. Entered filters will receive a letter. A filter is enabled unless its type is set to 'Disable filter'. By default, all enabled filters will be combined with AND. You can modify this in the expression box using Boolean combinations with AND, OR, NOT, and parentheses. NOT is applied before AND, and AND before OR. An explicit expression must refer to enabled filters only; filters it leaves out are not used."),
-      p("Range filters include both endpoints. Missing values do not satisfy a range or categorical filter. To also keep rows where the variable is missing, add a Missing Only filter on the same variable and combine the two with OR (for example, A OR B). This works for both range and categorical filters. NOT reverses the filter result, so NOT keeps rows where that filter's variable is missing, unless another filter joined by AND excludes them."),
-      p("Filtering on a weight, height, or a head circumference requires a special filter to avoid interfering with the required measurement type evaluation. To filter on a measurement value, use the wt_filter, ht_filter or hc_filter column that the app adds. For example, wt_filter from 0 to 10 keeps weights from 0 to 10 kg, and keeps a visit's heights and head circumferences if that visit has at least one weight from 0 to 10 kg. Weights outside the range are dropped. These columns cannot be used as stratifiers."),
-      tags$b("Example 1"),
-      p("Girls under 5 years: filter A = age_years from 0 to 5; filter B = sex, value 1. Leave the expression blank (A AND B)."),
-      tags$b("Example 2"),
-      p("Children under 5 years with a chronic condition, counting only measurements marked Include, at visits that are not acute. Filter A = age_years from 0 to 5; filter B = chronic_condition, value yes; filter C = bin_exclude, value Include; filter D = visit_type, value acute. Expression: A AND B AND C AND NOT D. NOT D also keeps rows where visit_type is missing."),
+      info_block("info-visits", "1. Visits", "tab2",
+        p("There are three ways to define visits."),
+        tags$ol(
+          tags$li(tags$b("Age as visit (default)."), " Without a visit ID, the age (or time from event) in days identifies a single visit, so there is at most one visit per patient per day. Fractional ages such as 400.25 and 400.75 are considered the same day."),
+          tags$li(tags$b("Multiple visits on one day."), " Requires a visit ID variable, mapped on Tab 2. Each visit ID is counted as a separate visit in the table and histogram, even if two visits are on the same day."),
+          tags$li(tags$b("Multiple days per visit."), " Requires a visit ID variable. A visit ID can span multiple days. The visit is shown on the histogram at the lowest age (or time from event) day with that visit ID, whether or not that day has an eligible value.")
+        ),
+        p("Options 2 and 3 can be combined: with a visit ID, each visit ID is one visit, whatever days it covers. Visit IDs with overlapping days are still separate visits.")),
 
-      hr(class = "section-divider"),
-      h4("Stratifiers"),
-      p("The primary stratifier splits the histogram and the availability summary. Secondary stratifiers (up to 2) affect only the multi-stratified table. Use categorical/binary for discrete groups, including two-level variables. A continuous stratifier needs a cutpoint. The histogram can show up to 8 groups. Stratifiers should have one value per visit; if a value differs within a visit, the value from the visit's first row in the file is used."),
+      info_block("info-measurements", "1. Measurements", "tab2",
+        p("On Tab 2, you can map up to 5 measurements. Each has a measurement type value (long format) or a column (semi-wide format), and a label that is used on Tab 3 and in exports. By default, the first two are set up for growthcleanr format: weight (WEIGHTKG) and height (HEIGHTCM)."),
+        p("'Counts as present' sets which values count for each measurement. Positive numbers only (the default): blank, non-numeric, zero and negative values are not counted. Any number: zero and negative numbers also count. Any non-blank value: text also counts; blank, NA, N/A, '.', NULL and Missing do not (upper or lower case). For the two number settings, values must be numbers: use a period for decimals and remove units or other text.")),
 
-      hr(class = "section-divider"),
-      h4("Preparing a CSV file"),
-      p("For help getting your data into CSV format, see ",
-        tags$a(href = "https://growthcleanr.org/articles/csv-format.html", target = "_blank",
-               "How to get your data into CSV format and back out again"),
-        " on the growthcleanr website.")
+      info_block("info-required", "2. What does 'required' mean?", "tab3",
+        p("To be counted, a visit must have at least one eligible value for every measurement type checked under 'Measurements required'. Which values are eligible is set by 'Counts as present' on Tab 2 (see 1. Measurements); with the default, blank, N/A, non-numeric, zero and negative values are not eligible."),
+        p("A visit can have more than one value for a measurement type. A visit with multiple values for one measurement type is counted only once in the histogram and in the visit columns of the table. A separate column counts all measurement values.")),
+
+      info_block("info-filters", "3. Filters", "tab3",
+        p("To apply filters, you must first enter and configure each desired filter. Entered filters will receive a letter. A filter is enabled unless its type is set to 'Disable filter'. By default, all enabled filters will be combined with AND. You can modify this in the expression box using Boolean combinations with AND, OR, NOT, and parentheses. NOT is applied before AND, and AND before OR. An explicit expression must refer to enabled filters only; filters it leaves out are not used. Filters apply to each row, so a filter on age can drop some days of a multi-day visit; the visit is still counted if its remaining rows have every required measurement type."),
+        p("Range filters include both endpoints. Missing values do not satisfy a range or categorical filter. To also keep rows where the variable is missing, add a Missing Only filter on the same variable and combine the two with OR (for example, A OR B). This works for both range and categorical filters. NOT reverses the filter result, so NOT keeps rows where that filter's variable is missing, unless another filter joined by AND excludes them."),
+        p("Filtering on a measurement value requires a special filter to avoid interfering with the required measurement type evaluation. To filter on a measurement value, use the m1_filter to m5_filter column that the app adds for each mapped measurement (m1_filter for Measurement 1, and so on). For example, if Measurement 1 is weight in kg, m1_filter from 0 to 10 keeps weights from 0 to 10 kg, and keeps a visit's other measurements if that visit has at least one weight from 0 to 10 kg. Weights outside the range are dropped. For a measurement set to count any non-blank value, its filter column holds text and is a categorical filter. Values that do not count as present (see 1. Measurements) are blank in these columns, so filters see only counted values; for example, with 'Positive numbers only', a weight of 0 is blank in m1_filter and counts as missing for a Missing Only filter. These columns cannot be used as stratifiers."),
+        tags$b("Example 1"),
+        p("Girls under 5 years: filter A = age_years from 0 to 5; filter B = sex, value 1. Leave the expression blank (A AND B)."),
+        tags$b("Example 2"),
+        p("Patients under 5 years with a chronic condition, counting only measurements marked Include, at visits that are not acute. Filter A = age_years from 0 to 5; filter B = chronic_condition, value yes; filter C = bin_exclude, value Include; filter D = visit_type, value acute. Expression: A AND B AND C AND NOT D. NOT D also keeps rows where visit_type is missing.")),
+
+      info_block("info-stratifiers", "4. Stratifiers", "tab3",
+        p("The primary stratifier splits the histogram and the availability summary. Secondary stratifiers (up to 2) affect only the multi-stratified table. Use categorical/binary for discrete groups, including two-level variables. A continuous stratifier needs a cutpoint. The histogram can show up to 8 groups. A stratifier must have one value per visit. Blank values are ignored, so a visit with a value on some rows and blanks on others takes that value. If a visit has more than one value, the app stops with a message; use that variable as a filter instead."))
     ),
 
     # =============== TAB 2: Load & map data ===============
@@ -604,8 +799,9 @@ ui <- fluidPage(
 
       br(),
 
-      h4(class = "step-heading", "First, load your data"),
+      h4(class = "step-heading", "First, load data"),
 
+      h5(class = "step-subheading", "Load your own data"),
       fileInput(
         "csv_file",
         "Choose .CSV File",
@@ -615,7 +811,7 @@ ui <- fluidPage(
           tags$b("Do not upload real patient data."),
           " This is a test version for co-authors; use the demo data or synthetic data only."),
 
-      p("Or load synthetic demo data:"),
+      h5(class = "step-subheading", "Or load synthetic demo dataset"),
       fluidRow(
         column(4, selectInput(
           "demo_choice",
@@ -651,7 +847,7 @@ ui <- fluidPage(
 
       selectInput(
         "id_col",
-        "Subject ID",
+        "Patient ID",
         choices = NULL
       ),
 
@@ -674,63 +870,46 @@ ui <- fluidPage(
         "Visit ID variable (optional)",
         choices = NULL
       ),
-      helpText("Without a visit ID, there is at most one visit per subject per day. See Tab 1 (Visits)."),
+      helpText("Without a visit ID, there is at most one visit per patient per day. See Tab 1 (Visits)."),
 
       conditionalPanel(
         "input.data_format == 'long'",
 
         selectInput(
           "param_col",
-          "Parameter Column",
+          "Measurement type column",
           choices = NULL
         ),
 
         selectInput(
           "measurement_col",
-          "Measurement Column",
-          choices = NULL
-        ),
-
-        textInput(
-          "weight_alias",
-          "Weight Parameter Value",
-          value = "WEIGHTKG"
-        ),
-
-        textInput(
-          "height_alias",
-          "Height Parameter Value",
-          value = "HEIGHTCM"
-        ),
-
-        textInput(
-          "head_alias",
-          "Head Circumference Parameter Value",
-          value = "HEADCM"
-        )
-      ),
-
-      conditionalPanel(
-        "input.data_format == 'semiwide'",
-
-        selectInput(
-          "weight_col",
-          "Weight Column",
-          choices = NULL
-        ),
-
-        selectInput(
-          "height_col",
-          "Height Column",
-          choices = NULL
-        ),
-
-        selectInput(
-          "head_col",
-          "Head Circumference Column",
+          "Value column",
           choices = NULL
         )
       ),
+
+      # Up to 5 measurements: code (long: measurement type value; semi-wide: column), label,
+      # and what counts as present
+      h5(class = "step-subheading", "Measurements"),
+      helpText("Map up to 5 measurements; leave the rest blank. A blank label uses the value or column name."),
+      fluidRow(class = "slot-header",
+        column(2, ""),
+        column(3, conditionalPanel("input.data_format == 'long'", tags$b("Measurement type value")),
+                  conditionalPanel("input.data_format == 'semiwide'", tags$b("Column"))),
+        column(3, tags$b("Label")),
+        column(4, tags$b("Counts as present"))
+      ),
+      lapply(seq_len(n_slots), function(i) fluidRow(class = "slot-row",
+        column(2, div(class = "slot-name", paste("Measurement", i))),
+        column(3,
+          conditionalPanel("input.data_format == 'long'",
+            textInput(paste0("meas_code_", i), NULL, value = default_slot_codes[i], width = "100%")),
+          conditionalPanel("input.data_format == 'semiwide'",
+            selectInput(paste0("meas_col_", i), NULL, choices = c("None" = ""), width = "100%"))),
+        column(3, textInput(paste0("meas_label_", i), NULL, value = default_slot_labels[i], width = "100%")),
+        column(4, selectInput(paste0("meas_mode_", i), NULL, choices = present_modes, selected = "positive",
+                              width = "100%"))
+      )),
 
       hr(),
 
@@ -764,7 +943,7 @@ ui <- fluidPage(
             "Apply all settings below",
             class = "btn-primary"
           ),
-          span(class = "apply-hint", "Click after any changes"),
+          span(class = "apply-hint", "Click \"Apply\" after any changes"),
 
           actionButton(
             "reset_all",
@@ -776,22 +955,19 @@ ui <- fluidPage(
 
           hr(),
 
-          h4("Measurement Types"),
+          h4("Measurements required"),
 
           checkboxGroupInput(
             "histogram_params",
-            "Required to have:",
-            choices = c(
-              "Weight" = "WEIGHTKG",
-              "Height" = "HEIGHTCM",
-              "Head Circumference" = "HEADCM"
-            ),
-            selected = c("WEIGHTKG", "HEIGHTCM")
+            span(class = "required-label", "Each counted visit is required to have:"),
+            # Choices are replaced with the mapped measurements' labels at Apply Mapping
+            choices = c("Weight" = "m1", "Height" = "m2"),
+            selected = c("m1", "m2")
           ),
 
           hr(),
 
-          h4("Display Settings for Age/Time to Event"),
+          h4("Display Settings for Age/Time from event"),
 
           div(
             class = "compact-settings",
@@ -827,12 +1003,12 @@ ui <- fluidPage(
           h4("Filters (optional)"),
 
           helpText(
-            "Hover over each step's title for help. See Tab 1 (Filters) for details and examples."
+            "Hover over each step's title or ? icon for help. See Tab 1 (Filters) for details and examples."
           ),
 
           div(
             class = "sidebar-step", title = "Click 'Add Filter' once for each filter. For each one, choose a variable and a filter type (Categorical/Binary, Continuous, Not Missing, Missing Only), then the values to keep. Filters are lettered A, B, C... in the order they are added.",
-            "1. Add all filters you may want to use"
+            "1. Add all filters you may want to use", icon("circle-question", class = "help-icon")
           ),
 
           div(
@@ -846,7 +1022,7 @@ ui <- fluidPage(
 
           div(
             class = "sidebar-step", title = "Type filter letters and operators separated by spaces, for example A AND (B OR C). Upper or lower case both work; the buttons insert the same text.",
-            "2. Type the filter expression in the box (or use the buttons)"
+            "2. Type the filter expression in the box (or use the buttons)", icon("circle-question", class = "help-icon")
           ),
 
           div(
@@ -872,7 +1048,17 @@ ui <- fluidPage(
             "Select up to 2 secondary stratifiers for the multi-stratified table only."
           ),
 
-          uiOutput("multi_strat_controls")
+          uiOutput("multi_strat_controls"),
+
+          hr(),
+
+          # Second Apply at the bottom; it clicks the top button, so there is one handler
+          tags$button(
+            id = "apply_filters_bottom", type = "button", class = "btn btn-default btn-primary",
+            onclick = "document.getElementById('apply_filters').click();",
+            "Apply all settings above"
+          ),
+          span(class = "apply-hint", "Click \"Apply\" after any changes")
         ),
 
         mainPanel(
@@ -935,8 +1121,8 @@ ui <- fluidPage(
 )
 
 server <- function(input, output, session) {
-  
-  hist_mode <- "visits"
+
+  observeEvent(input$go_tab2, updateTabsetPanel(session, "main_tabs", selected = "map"))
   
   
   table_stratifiers <- reactiveVal(list())
@@ -948,7 +1134,7 @@ server <- function(input, output, session) {
   
   filter_count <- reactiveVal(0)
   filter_ui_state <- new.env()  # column + type each filter's shown values belong to (not reactive)
-  apply_error <- reactiveVal(NULL)  # why the last Apply was rejected; NULL after a successful Apply (ADV-18)
+  apply_error <- reactiveVal(NULL)  # why the last Apply was rejected; NULL after a successful Apply
   output$apply_status <- renderUI({
     msg <- apply_error()
     if (is.null(msg)) return(NULL)
@@ -962,8 +1148,7 @@ server <- function(input, output, session) {
   
   applied_presentation <- reactiveVal(
     list(
-      params = c("WEIGHTKG", "HEIGHTCM"),
-      # histogram_mode = "visits",
+      params = c("m1", "m2"),
       age_axis_unit = "years",
       hist_binwidth = 1,
       x_axis_frequency = 5
@@ -996,16 +1181,25 @@ server <- function(input, output, session) {
 
   })
 
+  # Measurement slots as currently set on Tab 2 (before Apply Mapping); mapped_slots() holds the set used at the
+  # last Apply Mapping, so labels on Tab 3 always match the mapped data.
+  current_slots <- reactive({
+    by_slot <- function(prefix) vapply(seq_len(n_slots), function(i) input[[paste0(prefix, i)]] %||% "", character(1))
+    codes <- if (identical(input$data_format, "semiwide")) by_slot("meas_col_") else by_slot("meas_code_")
+    make_slots(codes, by_slot("meas_label_"), by_slot("meas_mode_"))
+  })
+  mapped_slots <- reactiveVal(NULL)
+
   # Columns currently picked in the mapping dropdowns, named by role (updates live, before Apply Mapping)
   mapped_roles <- reactive({
-    roles <- c("Subject ID" = input$id_col %||% "",
+    roles <- c("Patient ID" = input$id_col %||% "",
                setNames(input$age_col %||% "", paste0(time_label(), " (days)")),
                "Visit ID" = input$visit_id_col %||% "")
     if (identical(input$data_format, "semiwide")) {
-      roles <- c(roles, "Weight" = input$weight_col %||% "", "Height" = input$height_col %||% "",
-                 "Head circumference" = input$head_col %||% "")
+      s <- current_slots()
+      roles <- c(roles, setNames(s$code, s$label))
     } else {
-      roles <- c(roles, "Parameter" = input$param_col %||% "", "Measurement" = input$measurement_col %||% "")
+      roles <- c(roles, "Measurement type" = input$param_col %||% "", "Value" = input$measurement_col %||% "")
     }
     roles <- roles[roles != "" & roles %in% names(dat())]
     roles[!duplicated(roles)]
@@ -1025,35 +1219,38 @@ server <- function(input, output, session) {
     )
   })
 
-  # One-line check that the parameter values or measurement columns are recognized (whole file, not just the preview)
+  # One-line check that the measurement type values or columns are recognized (whole file, not just the preview)
   output$recognized_rows <- renderText({
     d <- dat()
+    s <- current_slots()
     fmt <- function(x) format(x, big.mark = ",")
-    # Measurement values that are not numbers (e.g. "5,1", "5.1 kg") are not counted; say how many (ADV-03)
-    unreadable_msg <- function(n) if (n > 0) paste0(" ", fmt(n), " measurement values could not be read as ",
-      "numbers and will not be counted. Measurements must be numbers. Make sure to use a period for decimals ",
-      "and remove units or other text.") else ""
+    # Values that are not numbers (e.g. "5,1", "5.1 kg") are not counted in numeric slots; say how many, per slot.
+    # Slots set to "any non-blank value" skip this check.
+    unreadable_msg <- function(n_bad) {
+      n_bad <- n_bad[n_bad > 0]
+      if (!length(n_bad)) return("")
+      paste0(" ", paste0(fmt(n_bad), " ", names(n_bad), ifelse(n_bad == 1, " value", " values"), collapse = ", "),
+             " could not be read as numbers and will not be counted. Measurements must be numbers. Make sure to ",
+             "use a period for decimals and remove units or other text.")
+    }
+    if (!nrow(s)) return("No measurements are mapped yet.")
     if (identical(input$data_format, "semiwide")) {
-      cols <- c(input$weight_col, input$height_col, input$head_col)
-      cols <- cols[!is.na(cols) & nzchar(cols) & cols %in% names(d)]
-      n_pos <- function(col) if (is.null(col) || col == "" || !col %in% names(d)) 0L else
-        sum(suppressWarnings(as.numeric(d[[col]])) > 0, na.rm = TRUE)
-      n_bad <- sum(vapply(cols, function(col) sum(unreadable_numbers(d[[col]])), numeric(1)))
-      paste0("Values recognized: weight ", fmt(n_pos(input$weight_col)),
-             ", height ", fmt(n_pos(input$height_col)),
-             ", head circumference ", fmt(n_pos(input$head_col)), ".", unreadable_msg(n_bad))
+      s <- s[s$code %in% names(d), , drop = FALSE]
+      if (!nrow(s)) return("No measurement columns are mapped yet.")
+      n_ok <- vapply(seq_len(nrow(s)), function(k) sum(value_present(d[[s$code[k]]], s$mode[k])), numeric(1))
+      n_bad <- setNames(vapply(seq_len(nrow(s)), function(k)
+        if (s$mode[k] == "any") 0 else sum(unreadable_numbers(d[[s$code[k]]])), numeric(1)), s$label)
+      paste0("Values recognized: ", paste0(s$label, " ", fmt(n_ok), collapse = ", "), ".", unreadable_msg(n_bad))
     } else {
       req(input$param_col, input$param_col %in% names(d))
       p <- as.character(d[[input$param_col]])
-      n_w <- sum(p == input$weight_alias, na.rm = TRUE)
-      n_h <- sum(p == input$height_alias, na.rm = TRUE)
-      n_hc <- sum(p == input$head_alias, na.rm = TRUE)
-      is_meas <- !is.na(p) & p %in% c(input$weight_alias, input$height_alias, input$head_alias)
-      n_bad <- if (isTRUE(input$measurement_col %in% names(d)))
-        sum(unreadable_numbers(d[[input$measurement_col]]) & is_meas) else 0
-      paste0("Rows recognized: weight ", fmt(n_w), ", height ", fmt(n_h),
-             ", head circumference ", fmt(n_hc), ", other ", fmt(length(p) - n_w - n_h - n_hc), ".",
-             unreadable_msg(n_bad))
+      n_rows <- vapply(s$code, function(cc) sum(p == cc, na.rm = TRUE), numeric(1))
+      has_value <- isTRUE(input$measurement_col %in% names(d))
+      n_bad <- setNames(vapply(seq_len(nrow(s)), function(k)
+        if (s$mode[k] == "any" || !has_value) 0 else
+          sum(unreadable_numbers(d[[input$measurement_col]]) & !is.na(p) & p == s$code[k]), numeric(1)), s$label)
+      paste0("Rows recognized: ", paste0(s$label, " ", fmt(n_rows), collapse = ", "),
+             ", other ", fmt(length(p) - sum(n_rows)), ".", unreadable_msg(n_bad))
     }
   })
   
@@ -1159,7 +1356,7 @@ server <- function(input, output, session) {
           selectInput(
             paste0("table_strat_", i),
             paste0("Stratifier ", i),
-            choices = setdiff(names(analysis_dat()), names(measure_filter_cols)),
+            choices = setdiff(names(analysis_dat()), c(names(slot_filter_cols), internal_cols)),
             selected = isolate(strat$col)
           ),
           
@@ -1287,7 +1484,7 @@ server <- function(input, output, session) {
               
             }
 
-            # No level checkboxes: secondary strata split the shared cohort and never exclude visits (decided 2026-12-08)
+            # No level checkboxes: secondary strata split the shared cohort and never exclude visits
             NULL
 
           }
@@ -1312,7 +1509,10 @@ server <- function(input, output, session) {
     }
     for (spec in specs) {
       col <- spec$col
-      if (col %in% cols || !col %in% names(d)) next
+      if (col %in% cols || !col %in% names(qualifying_data())) next
+      msg <- stratifier_conflict(qualifying_data(), col)
+      validate(need(is.null(msg), msg))
+      d <- set_visit_value(d, qualifying_data(), col)
       x <- d[[col]]
       if (spec$type == "continuous") {
         validate(need(is.numeric(x), paste0(col, " must be numeric for continuous stratification.")))
@@ -1367,7 +1567,7 @@ server <- function(input, output, session) {
     req(d)
     req(ncol(d) > 0)
     
-    cols <- names(d)
+    cols <- setdiff(names(d), c(names(slot_filter_cols), internal_cols))
     
     non_id_cols <- cols[
       !grepl(
@@ -1474,7 +1674,7 @@ server <- function(input, output, session) {
       selectInput(
         "strat_col",
         "Stratifier",
-        choices = setdiff(names(d), names(measure_filter_cols)),
+        choices = setdiff(names(d), c(names(slot_filter_cols), internal_cols)),
         selected = settings$col
       ),
       
@@ -1575,8 +1775,6 @@ server <- function(input, output, session) {
   
   
   
-  # filter_count <- reactiveVal(0)
-  # applied_filters <- reactiveVal(NULL)
   
   observeEvent(input$apply_filters, {
     
@@ -1631,7 +1829,6 @@ server <- function(input, output, session) {
     applied_presentation(
       list(
         params = input$histogram_params,
-        histogram_mode = input$histogram_mode,
         age_axis_unit = input$age_axis_unit,
         hist_binwidth = input$hist_binwidth,
         x_axis_frequency = input$x_axis_frequency
@@ -1651,7 +1848,7 @@ server <- function(input, output, session) {
       
     } else {
 
-      # Use only ticks that belong to the current column; ticks left over from an earlier column are ignored (ADV-19)
+      # Use only ticks that belong to the current column; ticks left over from an earlier column are ignored
       strat_levels <- input$strat_levels
       if (!is_continuous_strat()) {
         x <- strat_data()[[settings$col]]
@@ -1725,7 +1922,7 @@ server <- function(input, output, session) {
           filter_type <- input[[paste0("filter_type_", my_i)]]
 
           # Keep the user's values only while the column and type stay the same; otherwise start from the new
-          # column's defaults (ADV-14, ADV-15). Values are read with isolate() so typing does not redraw the control.
+          # column's defaults. Values are read with isolate() so typing does not redraw the control.
           key <- paste0("f", my_i)
           same_col <- identical(filter_ui_state[[key]], c(colname, filter_type))
           assign(key, c(colname, filter_type), envir = filter_ui_state)
@@ -1758,6 +1955,11 @@ server <- function(input, output, session) {
               is.numeric(x)
             }
           
+          # A text measurement filter column (slot set to "any non-blank value") defaults to Categorical
+          if (use_range && !is.numeric(x) && colname %in% names(slot_filter_cols)) {
+            updateSelectInput(session, paste0("filter_type_", my_i), selected = "cat")
+            return(NULL)
+          }
           if (use_range && !is.numeric(x))
             return(helpText(paste0("'", colname, "' is not numeric, so it cannot be a continuous filter. ",
                                    "Choose Categorical/Binary, or another variable.")))
@@ -1801,7 +2003,10 @@ server <- function(input, output, session) {
                     "This variable has ",
                     length(choices),
                     " unique values. Variables with >20 levels are not available as categorical filters. ",
-                    "Use a continuous filter or choose another variable."
+                    # A text measurement filter column cannot be continuous
+                    if (colname %in% names(slot_filter_cols) && !is.numeric(x))
+                      "Use a Not Missing or Missing Only filter, or choose another variable."
+                    else "Use a continuous filter or choose another variable."
                   )
                 )
               )
@@ -1827,9 +2032,9 @@ server <- function(input, output, session) {
   
   
   # "Age" or "Time from Event" in user-facing labels; internal names (agedays, age_years, ...) do not change
-  time_label <- reactive(if (identical(input$time_label, "event")) "Time from Event" else "Age")
+  time_label <- reactive(if (identical(input$time_label, "event")) "Time from event" else "Age")
 
-  # New units start from widths that suit them (decided 2026-12-08, ADV-22): bar width, axis label spacing
+  # New units start from widths that suit them: bar width, axis label spacing
   observeEvent(input$age_axis_unit, {
     w <- switch(input$age_axis_unit, days = c(30, 365), months = c(1, 12), years = c(1, 5))
     updateNumericInput(session, "hist_binwidth", value = w[1])
@@ -1837,7 +2042,7 @@ server <- function(input, output, session) {
   }, ignoreInit = TRUE)
 
   observeEvent(input$time_label, {
-    updateSelectInput(session, "age_col", label = paste0(if (time_label() == "Age") "Visit Age" else "Time from Event", " (Days)"))
+    updateSelectInput(session, "age_col", label = paste0(if (time_label() == "Age") "Visit Age" else "Time from event", " (Days)"))
   }, ignoreInit = TRUE)
 
   analysis_dat <- eventReactive(input$apply_mapping, {
@@ -1851,10 +2056,11 @@ server <- function(input, output, session) {
 
     visit_id_source <- input$visit_id_col
 
-    aliases <- if (input$data_format == "long")
-      c(Weight = input$weight_alias, Height = input$height_alias, `Head circumference` = input$head_alias)
-    else c(Weight = input$weight_col, Height = input$height_col, `Head circumference` = input$head_col)
-    problem <- mapping_problem(d, input$age_col, aliases, input$data_format)
+    slots <- current_slots()
+    aliases <- setNames(slots$code, slots$label)
+    problem <- mapping_problem(d, input$age_col, aliases, input$data_format,
+                               param_col = if (input$data_format == "long") input$param_col %||% "",
+                               detected = detected_format())
     if (!is.null(problem)) {
       showNotification(problem, type = "error", duration = NULL)
       req(FALSE)  # stop quietly: the session keeps running and nothing downstream updates
@@ -1871,65 +2077,16 @@ server <- function(input, output, session) {
     }
 
     if (input$data_format == "long") {
-      
       req(input$param_col)
       req(input$measurement_col)
-      
       out <- d %>%
-        mutate(
-          subjid = .data[[input$id_col]],
-          agedays = .data[[input$age_col]],
-          param = case_when(
-            as.character(.data[[input$param_col]]) == input$weight_alias ~ "WEIGHTKG",
-            as.character(.data[[input$param_col]]) == input$height_alias ~ "HEIGHTCM",
-            as.character(.data[[input$param_col]]) == input$head_alias ~ "HEADCM",
-            TRUE ~ as.character(.data[[input$param_col]])
-          ),
-          measurement = suppressWarnings(as.numeric(.data[[input$measurement_col]]))
-        )
-      
+        mutate(subjid = .data[[input$id_col]], agedays = .data[[input$age_col]]) %>%
+        map_measures("long", slots, type_col = input$param_col, value_col = input$measurement_col)
     } else {
-      
-      measurement_cols <- c(
-        input$weight_col,
-        input$height_col,
-        input$head_col
-      )
-      
-      measurement_cols <- measurement_cols[
-        !is.null(measurement_cols) &
-          !is.na(measurement_cols) &
-          measurement_cols != "" &
-          measurement_cols %in% names(d)
-      ]
-      
-      validate(
-        need(
-          length(measurement_cols) > 0,
-          "Select at least one measurement column."
-        )
-      )
-      
       out <- d %>%
-        mutate(
-          subjid = .data[[input$id_col]],
-          agedays = .data[[input$age_col]]
-        ) %>%
+        mutate(subjid = .data[[input$id_col]], agedays = .data[[input$age_col]]) %>%
         select(subjid, agedays, everything()) %>%
-        tidyr::pivot_longer(
-          cols = all_of(measurement_cols),
-          names_to = "param",
-          values_to = "measurement",
-          values_transform = list(measurement = ~ suppressWarnings(as.numeric(.x)))
-        ) %>% 
-        mutate(
-          param = case_when(
-            param == input$weight_col ~ "WEIGHTKG",
-            param == input$height_col ~ "HEIGHTCM",
-            param == input$head_col ~ "HEADCM",
-            TRUE ~ as.character(param)
-          )
-        )
+        map_measures("semiwide", slots)
     }
     
     if (!is.null(visit_id_source) &&
@@ -1945,24 +2102,33 @@ server <- function(input, output, session) {
       
       out <- out %>%
         mutate(
-          # Without a Visit ID, a visit is a subject + whole day of age (decided 2026-12-08, ADV-09)
+          # Without a Visit ID, a visit is a subject + whole day of age
           visit_id = as.character(floor(agedays))
         )
     }
     
     mapped_filename(data_source()$name)
+    mapped_slots(slots)
     out %>%
       mutate(
         age_days = agedays,
         age_months = agedays / 30.4375,
         age_years = agedays / 365.25
       ) %>%
-      add_measure_filter_cols()
+      add_measure_filter_cols(slots)
   })
   
   observeEvent(input$apply_mapping, {
     req(analysis_dat())
     showNotification("Mapping applied successfully.", type = "message")
+    # After mapping, "Measurements required" lists the mapped measurements; start with slots 1 and 2 (or the first mapped one)
+    s <- mapped_slots()
+    start <- intersect(c("m1", "m2"), s$id)
+    if (!length(start)) start <- s$id[1]
+    updateCheckboxGroupInput(session, "histogram_params", choices = setNames(s$id, s$label), selected = start)
+    p <- applied_presentation()
+    p$params <- start
+    applied_presentation(p)
     if (nzchar(input$visit_id_col %||% "")) {
       note <- visit_id_span_note(analysis_dat())
       if (!is.null(note)) showNotification(note, type = "warning", duration = NULL)
@@ -2022,7 +2188,7 @@ server <- function(input, output, session) {
                 selectInput(
                   paste0("filter_col_", i),
                   NULL,
-                  choices = names(analysis_dat()),
+                  choices = setdiff(names(analysis_dat()), internal_cols),
                   selected =
                     input[[paste0("filter_col_", i)]] %||%
                     if(
@@ -2082,7 +2248,7 @@ server <- function(input, output, session) {
     filename = function() {
       
       paste0(
-        "Visit_Availability_",
+        "CoAvail_Histogram_",
         Sys.Date(),
         ".",
         input$plot_format
@@ -2106,9 +2272,9 @@ server <- function(input, output, session) {
   )
   
   output$strat_table_heading <- renderText(paste0(
-    "Visit Availability Summary: ", required_label(applied_presentation()$params), " (Primary Stratifier Only)"))
+    "Visit Availability Summary: ", required_label(applied_presentation()$params, mapped_slots()), " (Primary Stratifier Only)"))
   output$multi_table_heading <- renderText(paste0(
-    "Multi-Stratified Summary: ", required_label(applied_presentation()$params), " (Primary and Secondary Stratifiers)"))
+    "Multi-Stratified Summary: ", required_label(applied_presentation()$params, mapped_slots()), " (Primary and Secondary Stratifiers)"))
   # Show the multi-stratified section only after a secondary stratifier has been applied.
   output$has_secondary_strat <- reactive(length(applied_table_stratifiers()) > 0)
   outputOptions(output, "has_secondary_strat", suspendWhenHidden = FALSE)
@@ -2116,14 +2282,14 @@ server <- function(input, output, session) {
   output$download_strat_table <- downloadHandler(
     
     filename = function() {
-      paste0("Summary_Tables_", Sys.Date(), ".xlsx")
+      paste0("CoAvail_Summary_Tables_", Sys.Date(), ".xlsx")
     },
     
     content = function(file) {
       
       wb <- openxlsx::createWorkbook()
       # Each table sheet starts with a title row naming the required measures; the table starts at row 3
-      excel_title <- paste0("Required to have: ", required_label(applied_presentation()$params))
+      excel_title <- paste0("Measurements required: ", required_label(applied_presentation()$params, mapped_slots()))
       
       # Sheet 1: Main table shown on screen
       # Includes filtered data and primary stratification, if applied
@@ -2215,7 +2381,7 @@ server <- function(input, output, session) {
     updateSelectInput(
       session,
       "visit_id_col",
-      choices = c("Use Age Days as Visit ID" = "", cols),
+      choices = c("None (one visit per day)" = "", cols),
       selected = ""
     )
     
@@ -2246,47 +2412,18 @@ server <- function(input, output, session) {
       ]
     )
     
-    weight_match <- grep(
-      "weight",
-      cols,
-      ignore.case = TRUE,
-      value = TRUE
-    )
-    
-    height_match <- grep(
-      "height",
-      cols,
-      ignore.case = TRUE,
-      value = TRUE
-    )
-    
-    head_match <- grep(
-      "head",
-      cols,
-      ignore.case = TRUE,
-      value = TRUE
-    )
-    
-    updateSelectInput(
-      session,
-      "weight_col",
-      choices = c("None" = "", cols),
-      selected = if (length(weight_match)) weight_match[1] else ""
-    )
-    
-    updateSelectInput(
-      session,
-      "height_col",
-      choices = c("None" = "", cols),
-      selected = if (length(height_match)) height_match[1] else ""
-    )
-    
-    updateSelectInput(
-      session,
-      "head_col",
-      choices = c("None" = "", cols),
-      selected = if (length(head_match)) head_match[1] else ""
-    )
+    # Semi-wide measurement columns: slots 1 and 2 start on a weight and a height column if there is one
+    # (growthcleanr-style defaults); the other slots start at None.
+    starts <- c(grep("weight", cols, ignore.case = TRUE, value = TRUE)[1],
+                grep("height", cols, ignore.case = TRUE, value = TRUE)[1])
+    for (i in seq_len(n_slots)) {
+      updateSelectInput(
+        session,
+        paste0("meas_col_", i),
+        choices = c("None" = "", cols),
+        selected = if (i <= 2 && !is.na(starts[i])) starts[i] else ""
+      )
+    }
     
     updateRadioButtons(
       session,
@@ -2315,29 +2452,29 @@ server <- function(input, output, session) {
   # Caption for the histogram (on screen and exported): what was counted, so an exported figure stands on its own
   plot_caption <- reactive({
     m <- metadata_table()
-    items <- c("Required to have", "Filter expression", "Filter definitions")
+    items <- c("Measurements required", "Filter expression", "Filter definitions")
     lines <- paste0(items, ": ", m$Value[match(items, m$Item)])
     paste(strwrap(lines, 110, exdent = 4), collapse = "\n")
   })
 
-  # Why nothing is shown (ADV-05): no measure ticked, a required measure with no usable rows, or the settings
+  # Why nothing is shown: no measure ticked, a required measure with no usable rows, or the settings
   empty_message <- reactive({
     params <- applied_presentation()$params
-    if (!length(params)) return("Tick at least one measurement type under 'Required to have', then click 'Apply all settings below'.")
+    if (!length(params)) return("Tick at least one measurement type under 'Measurements required', then click 'Apply all settings below'.")
     d <- analysis_dat()
-    have <- unique(d$param[is.finite(d$measurement) & d$measurement > 0])
+    have <- unique(d$.meastype[d$.present])
     missing <- setdiff(params, have)
     if (length(missing)) {
-      what <- paste(measure_labels[missing], collapse = " or ")
-      return(paste0("No rows are mapped to ", what, ". Check the ", what, " parameter value (or column) on Tab 2."))
+      what <- paste(slot_label(missing, mapped_slots()), collapse = " or ")
+      return(paste0("No rows are mapped to ", what, ". Check the ", what, " measurement type value (or column) and ",
+                    "'Counts as present' on Tab 2."))
     }
-    "No visits meet the current settings. Check 'Required to have', the filters, and the parameter values mapped on Tab 2."
+    "No visits meet the current settings. Check 'Measurements required', the filters, and the measurements mapped on Tab 2."
   })
 
   stratified_plot_obj <- reactive({
     
     presentation <- applied_presentation()
-    hist_mode <- "visits"
     
     unit <- presentation$age_axis_unit
     
@@ -2362,22 +2499,7 @@ server <- function(input, output, session) {
     # No stratifier applied
     if (is.null(strat_col)) {
       
-      plot_dat <- if (hist_mode == "obs") {
-        
-        d %>%
-          transmute(
-            age_plot = agedays / age_div
-          )
-        
-      } else {
-        
-        d %>%
-          distinct(subjid, visit_id, .keep_all = TRUE) %>%
-          transmute(
-            age_plot = agedays / age_div
-          )
-        
-      }
+      plot_dat <- d %>% transmute(age_plot = .visit_age / age_div)
       
       return(
         
@@ -2393,7 +2515,7 @@ server <- function(input, output, session) {
             )
           ) +
           labs(
-            title = paste(time_label(), "Distribution"),
+            title = paste(time_label(), "distribution"),
             x = age_label,
             y = "Count",
             caption = plot_caption()
@@ -2403,26 +2525,8 @@ server <- function(input, output, session) {
       )
     }
     
-    plot_dat <- if (hist_mode == "obs") {
-      
-      d %>%
-        filter(!is.na(.strat_group)) %>%
-        transmute(
-          age_plot = agedays / age_div,
-          group = .strat_group
-        )
-      
-    } else {
-      
-      d %>%
-        distinct(subjid, visit_id, .keep_all = TRUE) %>%
-        filter(!is.na(.strat_group)) %>%
-        transmute(
-          age_plot = agedays / age_div,
-          group = .strat_group
-        )
-      
-    }
+    plot_dat <- d %>% filter(!is.na(.strat_group)) %>%
+      transmute(age_plot = .visit_age / age_div, group = .strat_group)
 
     n_groups <- n_distinct(plot_dat$group)
     if (n_groups > length(okabe_ito)) {
@@ -2463,21 +2567,11 @@ server <- function(input, output, session) {
           presentation$x_axis_frequency
         )
       ) +
-      # after
       scale_fill_manual(
         values = okabe_ito_values(n_distinct(plot_dat$group))
       ) +
       labs(
-        title = paste0(
-          plot_title,
-          " (",
-          ifelse(
-            hist_mode == "obs",
-            "Observations",
-            "Visits"
-          ),
-          ")"
-        ),
+        title = paste0(plot_title, " (Visits)"),
         x = age_label,
         y = "Count",
         fill = strat_col,
@@ -2541,13 +2635,14 @@ server <- function(input, output, session) {
     secondary <- applied_table_stratifiers()
     data.frame(
       Item = c("Filename", "Filter expression", "Filter definitions", "Primary stratifier", "Secondary stratifiers",
-               "Required to have"),
+               "Measurements required", "Measurement definitions"),
       Value = c(mapped_filename(),
                 if (is.null(tree)) "None" else boolean_label(tree),
                 if (length(filters)) paste(vapply(filters, describe_filter, character(1)), collapse = "; ") else "None",
                 describe_strat(applied_stratifier()),
                 if (length(secondary)) paste(vapply(secondary, function(spec) { spec$levels <- NULL; describe_strat(spec) }, character(1)), collapse = "; ") else "None",
-                required_label(applied_presentation()$params)),
+                required_label(applied_presentation()$params, mapped_slots()),
+                slot_definitions(mapped_slots())),
       stringsAsFactors = FALSE)
   })
   
@@ -2576,12 +2671,14 @@ server <- function(input, output, session) {
   })
   
   visit_records <- reactive({
-    # Prefer the first row with a finite age; ties retain input order.
-    d <- qualifying_data() %>% arrange(!is.finite(agedays)) %>%
-      distinct(subjid, visit_id, .keep_all = TRUE) %>%
-      filter(is.finite(agedays))
+    q <- qualifying_data()
     settings <- applied_stratifier()
+    msg <- stratifier_conflict(q, settings$col)
+    validate(need(is.null(msg), msg))
+    d <- q %>% distinct(subjid, visit_id) %>%
+      inner_join(visit_start_ages(analysis_dat()), by = c("subjid", "visit_id"))
     if (!is.null(settings)) {
+      d <- set_visit_value(d, q, settings$col)
       x <- d[[settings$col]]
       if (isTRUE(settings$continuous)) {
         validate(need(is.numeric(x), "Continuous stratification requires a numeric variable."))
@@ -2595,7 +2692,7 @@ server <- function(input, output, session) {
         d$.strat_group <- ifelse(is.na(x), "Missing", as.character(x))
       }
       # Missing stratifier values form their own "Missing" group. Unticked levels (including Missing) are left out
-      # everywhere, so Overall = the sum of the strata shown (decided 2026-12-04).
+      # everywhere, so Overall = the sum of the strata shown.
       if (!isTRUE(settings$continuous) && !is.null(settings$levels))
         d <- d %>% filter(.strat_group %in% c(setdiff(settings$levels, "Missing"), "Missing"))
       if (identical(settings$include_missing, FALSE))
