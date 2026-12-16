@@ -3,26 +3,81 @@ library(dplyr)
 library(ggplot2)
 library(DT)
 library(scales)
-library(openxlsx)
+library(writexl)
 
 options(shiny.maxRequestSize = 2 * 1024^3) # 2 GB
 
 # Histogram caption (required measures and filters): left-aligned, smaller than the axis text
 caption_theme <- ggplot2::theme(plot.caption = ggplot2::element_text(hjust = 0, size = 11, colour = "grey30"))
 
-okabe_ito <- c(
-  blue      = "#0072B2",
-  orange    = "#E69F00",
-  green     = "#009E73",
-  purple    = "#CC79A7",
-  sky       = "#56B4E9",
-  vermilion = "#D55E00",
-  yellow    = "#F0E442",
-  grey      = "#999999"
+# Colors for the groups of the stratified histogram, used in this order. Chosen to stay distinguishable with
+# color vision deficiency (deuteranopia, protanopia, tritanopia) and to be visible on white.
+strat_colors <- c(
+  blue       = "#0072B2",
+  vermillion = "#D55E00",
+  green      = "#009E73",
+  gold       = "#D39D00",
+  sky        = "#56B4E9",
+  pink       = "#B71C5B",
+  indigo     = "#332288",
+  navy       = "#041E42"
 )
 
-# The stratified histogram is limited to length(okabe_ito) groups (checked where it is drawn)
-okabe_ito_values <- function(n) unname(okabe_ito[seq_len(n)])
+# The stratified histogram is limited to length(strat_colors) groups (checked where it is drawn)
+strat_color_values <- function(n) unname(strat_colors[seq_len(n)])
+
+# Optional white lines or dots on the stratified bars, one kind per color. They are drawn as plain shapes on top of solid
+# bars, not as R fill patterns, because patterned bars can disappear in the browser (Shinylive) version.
+strat_marks <- setNames(c("none", "up", "dots", "down", "flat", "dots", "up", "none"), strat_colors)
+
+# Marks of one kind clipped to the rectangles x0-x1, y0-y1 (0-1 panel coordinates). All rectangles share one grid with
+# spacing dx, dy, so marks line up from bar to bar.
+mark_grob <- function(x0, x1, y0, y1, kind, dx, dy) {
+  per_bar <- function(f) do.call(rbind, Map(f, x0, x1, y0, y1))
+  between <- function(lo, hi, step) {  # multiples of `step` from lo to hi
+    k <- c(ceiling(lo / step), floor(hi / step))
+    if (k[1] > k[2]) numeric(0) else seq(k[1], k[2]) * step
+  }
+  if (kind == "none") return(grid::nullGrob())
+  if (kind == "dots") {
+    p <- per_bar(function(a, b, c, d) {
+      g <- expand.grid(x = between(a, b, dx), y = between(c, d, dy))
+      g[round(g$x / dx + g$y / dy) %% 2 == 0, ]
+    })
+    if (!NROW(p)) return(grid::nullGrob())
+    return(grid::pointsGrob(p$x, p$y, pch = 16, size = grid::unit(1, "mm"), default.units = "npc",
+                            gp = grid::gpar(col = "white")))
+  }
+  # Lines y = slope * x + k
+  slope <- c(up = 1, down = -1, flat = 0)[[kind]] * dy / dx
+  p <- per_bar(function(a, b, c, d) {
+    k <- between(c - max(slope * c(a, b)), d - min(slope * c(a, b)), 2 * dy)
+    if (slope == 0) return(data.frame(x = rep(a, length(k)), xend = rep(b, length(k)), y = k, yend = k))
+    from <- pmax(a, pmin((c - k) / slope, (d - k) / slope))
+    to <- pmin(b, pmax((c - k) / slope, (d - k) / slope))
+    data.frame(x = from, xend = to, y = slope * from + k, yend = slope * to + k)[to > from, ]
+  })
+  if (!NROW(p)) return(grid::nullGrob())
+  grid::segmentsGrob(p$x, p$y, p$xend, p$yend, default.units = "npc", gp = grid::gpar(col = "white", lwd = 1.1))
+}
+
+# Histogram bars with marks, in the plot and in the legend keys
+GeomMarkedBar <- ggproto("GeomMarkedBar", GeomBar,
+  draw_panel = function(self, data, panel_params, coord, ...) {
+    bars <- coord$transform(data, panel_params)
+    bars <- bars[bars$ymax > bars$ymin, ]
+    marks <- lapply(split(bars, bars$fill), function(b)
+      mark_grob(b$xmin, b$xmax, b$ymin, b$ymax, strat_marks[[b$fill[1]]], dx = 0.008, dy = 0.016))
+    outline <- transform(data, fill = NA)
+    # Fill, then marks, then the outline on top
+    grid::grobTree(GeomRect$draw_panel(data, panel_params, coord), do.call(grid::gList, unname(marks)),
+                   GeomRect$draw_panel(outline, panel_params, coord))
+  },
+  draw_key = function(data, params, size) grid::grobTree(
+    grid::rectGrob(gp = grid::gpar(fill = data$fill, col = NA)),
+    mark_grob(0, 1, 0, 1, strat_marks[[data$fill]], dx = 0.17, dy = 0.17),
+    grid::rectGrob(gp = grid::gpar(fill = NA, col = data$colour, lwd = data$linewidth * .pt)))
+)
 
 # ---- Pure helpers (no reactivity; tested directly in tests/) ----
 
@@ -86,11 +141,18 @@ parse_boolean <- function(expression, ids) {
   node
 }
 
+# Masks are TRUE (keep), FALSE (drop) or NA (the filter does not apply to this row). Where one side of AND / OR is NA,
+# the other side decides; NOT leaves NA as it is.
 boolean_eval <- function(node, masks) {
+  combine <- function(op) {
+    a <- boolean_eval(node$left, masks)
+    b <- boolean_eval(node$right, masks)
+    ifelse(is.na(a), b, ifelse(is.na(b), a, op(a, b)))
+  }
   switch(node$op, ID = masks[[node$id]],
          NOT = !boolean_eval(node$left, masks),
-         AND = boolean_eval(node$left, masks) & boolean_eval(node$right, masks),
-         OR = boolean_eval(node$left, masks) | boolean_eval(node$right, masks))
+         AND = combine(`&`),
+         OR = combine(`|`))
 }
 
 boolean_label <- function(node) {
@@ -99,24 +161,20 @@ boolean_label <- function(node) {
          paste0("(", boolean_label(node$left), " ", node$op, " ", boolean_label(node$right), ")"))
 }
 
-summary_str <- function(x) {
-  
-  if (length(x) == 0 || all(is.na(x))) {
-    return(NA_character_)
-  }
-  
-  q <- quantile(
-    x,
-    probs = c(0.25, 0.50, 0.75),
-    na.rm = TRUE
-  )
-  
-  # Up to 2 decimals, half rounds up (not sprintf's half-to-even), trailing zeros dropped: 2, 2.5, 2.33, 1.75.
-  r <- floor(q * 100 + 0.5 + 1e-9) / 100
-  formatted <- sub("[.]?0+$", "", sprintf("%.2f", r))
-  sprintf("%s (%s, %s)", formatted[2], formatted[1], formatted[3])
-  
+# Up to 2 decimals, half rounds up (not sprintf's half-to-even), trailing zeros dropped: 2, 2.5, 2.33, 1.75.
+format_2dp <- function(x) sub("[.]?0+$", "", sprintf("%.2f", floor(x * 100 + 0.5 + 1e-9) / 100))
+
+median_q1_q3 <- function(median, q1, q3) {
+  ifelse(is.na(median), NA_character_, sprintf("%s (%s, %s)", format_2dp(median), format_2dp(q1), format_2dp(q3)))
 }
+
+summary_str <- function(x) {
+  q <- if (all(is.na(x))) rep(NA_real_, 3) else unname(quantile(x, probs = c(0.25, 0.50, 0.75), na.rm = TRUE))
+  median_q1_q3(q[2], q[1], q[3])
+}
+
+# Percentages to 1 decimal, on a 0-100 scale; 0 if the total is 0. Shown on screen and exported as is.
+pct_of <- function(n, total) as.numeric(sprintf("%.1f", if (total > 0) 100 * n / total else 0 * n))
 
 # ---- Measurement slots ----
 # Up to 5 measurement types. Each slot has a code (the measurement type value in long data, or the column name in
@@ -203,11 +261,47 @@ slot_label <- function(ids, slots) {
   out
 }
 
-# "Weight + Height" etc.: the measures required at each visit. Shown once in table headings, the Excel title rows
+# "Weight + Height" etc.: the measures required at each visit. Shown once in table headings
 # and Metadata, not as a column.
 required_label <- function(params, slots = NULL) {
   if (!length(params)) return("None")
   paste(slot_label(params, slots), collapse = " + ")
+}
+
+# Stratify by presence: each measurement is set to Require, Stratify or Neither on Tab 3
+measure_roles_choices <- c("Require" = "require", "Stratify" = "stratify", "Neither" = "neither")
+max_presence <- 2L  # measurements that can be set to Stratify at once (up to 4 groups)
+
+# Problem with the Require / Stratify / Neither settings that stops Apply; NULL if none
+roles_problem <- function(roles) {
+  n <- sum(roles == "stratify")
+  if (n > max_presence)
+    return(paste0("Up to ", max_presence, " measurements can be set to Stratify, but ", n, " are. Change the others to ",
+                  "Require or Neither."))
+  if (n > 0 && !any(roles == "require"))
+    return("To use Stratify, set at least one measurement to Require.")
+  NULL
+}
+
+# "Presence of Height, BP": the name of the presence stratifier in tables, the legend and Metadata
+presence_name <- function(ids, slots) paste("Presence of", paste(slot_label(ids, slots), collapse = ", "))
+
+# Every presence group in its fixed display order: "Height-Y", "Height-N"; for two measurements
+# "Height-Y | BP-Y", "Height-Y | BP-N", "Height-N | BP-Y", "Height-N | BP-N"
+presence_levels <- function(ids, slots) {
+  each <- lapply(slot_label(ids, slots), function(l) paste0(l, c("-Y", "-N")))
+  Reduce(function(a, b) as.vector(t(outer(a, b, paste, sep = " | "))), each)
+}
+
+# Presence group of each visit in `visits`. `d` holds the rows left after filters, so a value that was filtered out or
+# does not count as present is absent (the same rule as Require).
+presence_groups <- function(visits, d, ids, slots) {
+  key <- function(x) paste(x$subjid, x$visit_id, sep = "\r")
+  parts <- lapply(ids, function(id) {
+    has <- key(visits) %in% key(d[d$.present & d$.meastype %in% id, , drop = FALSE])
+    paste0(slot_label(id, slots), ifelse(has, "-Y", "-N"))
+  })
+  do.call(paste, c(parts, sep = " | "))
 }
 
 # "Weight = WEIGHTKG (positive numbers only); ..." for the Metadata sheet
@@ -216,57 +310,78 @@ slot_definitions <- function(slots) {
   paste0(slots$label, " = ", slots$code, " (", present_mode_text[slots$mode], ")", collapse = "; ")
 }
 
-make_summary_table <- function(d, selected_params) {
-  
-  if (is.null(selected_params) ||
-      length(selected_params) == 0) {
-    return(data.frame())
-  }
-  
-  visit_keys <- c("subjid", "visit_id")
-  
-  make_row <- function(obs_df, visit_df) {
-    
-    visits_per_patient <- visit_df %>% count(subjid) %>% pull(n)
-    
-    data.frame(
-      `Unique Patients` =
-        comma(n_distinct(visit_df$subjid)),
-      
-      `Total Visits` =
-        comma(nrow(visit_df)),
-      
-      `Visits per Patient\nMedian (Q1, Q3)` = summary_str(visits_per_patient),
-      `Visits per Patient\nMin, Max` = if (length(visits_per_patient))
-        paste(min(visits_per_patient), max(visits_per_patient), sep = ", ") else NA_character_,
-      `Total Measurements` = comma(nrow(obs_df)),
-      
-      check.names = FALSE
-    )
-  }
-  
-  rows <- list()
-  
-  # `d` always comes from qualifying_data(), so every visit in it already has
-  # all of `selected_params`; no need to re-check per visit (slow on large data).
-  combined_obs <- d %>%
-    filter(.meastype %in% selected_params)
-
-  combined_visits <- combined_obs %>%
-    distinct(subjid, visit_id)
-  
-  rows[[length(rows) + 1]] <- make_row(
-    combined_obs,
-    combined_visits
+# One row of counts, as plain numbers, for the rows `d`. `d` always comes from qualifying_data(), so every visit in it
+# already has all of `params`; no need to re-check per visit (slow on large data). These numbers are exported as is;
+# display_summary() turns them into the on-screen columns.
+summary_numbers <- function(d, params) {
+  obs <- d %>% filter(.meastype %in% params)
+  visits <- obs %>% distinct(subjid, visit_id)
+  per_patient <- visits %>% count(subjid) %>% pull(n)
+  q <- if (length(per_patient)) unname(quantile(per_patient, probs = c(0.25, 0.50, 0.75))) else rep(NA_real_, 3)
+  data.frame(
+    n_patients = length(per_patient),
+    n_visits = nrow(visits),
+    visits_median = q[2], visits_q1 = q[1], visits_q3 = q[3],
+    visits_min = if (length(per_patient)) min(per_patient) else NA_integer_,
+    visits_max = if (length(per_patient)) max(per_patient) else NA_integer_,
+    n_measurements = nrow(obs)
   )
-  bind_rows(rows)
 }
 
-# Measurement filter columns (m1_filter-m5_filter) added at mapping. Each
+# Patients and visits as percentages of the Overall row (the first row)
+add_pct <- function(numbers) {
+  numbers %>%
+    mutate(pct_patients = pct_of(n_patients, n_patients[1]), .after = n_patients) %>%
+    mutate(pct_visits = pct_of(n_visits, n_visits[1]), .after = n_visits)
+}
+
+# On-screen columns for summary_numbers(); percentage columns only if add_pct() has been applied
+pct_count_cols <- c("Unique Patients", "Total Visits")
+pct_col <- function(col) paste0(col, " (% of total N)")
+display_summary <- function(numbers) {
+  pct_text <- function(x) if (is.null(x)) NULL else sprintf("%.1f%%", x)
+  cols <- list(
+    "Unique Patients" = comma(numbers$n_patients),
+    "Unique Patients (% of total N)" = pct_text(numbers$pct_patients),
+    "Total Visits" = comma(numbers$n_visits),
+    "Total Visits (% of total N)" = pct_text(numbers$pct_visits),
+    "Visits per Patient\nMedian (Q1, Q3)" = median_q1_q3(numbers$visits_median, numbers$visits_q1, numbers$visits_q3),
+    "Visits per Patient\nMin, Max" = ifelse(is.na(numbers$visits_min), NA_character_,
+                                            paste(numbers$visits_min, numbers$visits_max, sep = ", ")),
+    "Total Measurements" = comma(numbers$n_measurements)
+  )
+  as.data.frame(Filter(Negate(is.null), cols), check.names = FALSE, optional = TRUE)
+}
+
+make_summary_table <- function(d, params) display_summary(summary_numbers(d, params))
+
+# Export sheet for a stratified table: stratum columns, then the numbers. Repeated column names (for example, a
+# stratifier named n_visits) get a suffix.
+export_table <- function(strata, numbers) {
+  out <- cbind(strata, numbers)
+  names(out) <- make.unique(c(names(strata), names(numbers)), sep = "_")
+  out
+}
+
+# On-screen summary table: percentages (if any) are shown under their count, in the same cell
+summary_datatable <- function(tab, ...) {
+  shown <- intersect(pct_count_cols, names(tab)[pct_col(names(tab)) %in% names(tab)])
+  for (col in shown) {
+    tab[[col]] <- paste0(tab[[col]], "<br>(", tab[[pct_col(col)]], ")")
+    tab[[pct_col(col)]] <- NULL
+  }
+  at <- match(shown, names(tab))
+  headers <- names(tab)
+  headers[at] <- paste0(headers[at], "<br>(% of total N)")
+  # Only the cells and headers built here hold HTML; everything else, such as stratifier values, is escaped
+  datatable(tab, colnames = headers, rownames = FALSE, escape = setdiff(seq_along(tab), at),
+            options = list(pageLength = 100, scrollX = TRUE, dom = "t"), ...)
+}
+
+# Measurement filter columns (m*_filter: m1_filter-m5_filter) added at mapping. Each
 # holds the row's own value on rows of its slot and NA elsewhere: a number for numeric slots, text (missing tokens as
-# NA) for "any non-blank value" slots. In apply_filters, a row of that slot is judged by its own value; every other row
-# of the visit is judged by whether the visit has ANY row of that slot that passes (so heights are not dropped by a
-# weight filter). Not offered as stratifiers.
+# NA) for "any non-blank value" slots. In apply_filters, a filter on one of these columns applies only to that slot's
+# rows, so a weight filter does not affect heights. Not offered as stratifiers.
 add_measure_filter_cols <- function(d, slots) {
   for (k in seq_len(nrow(slots))) {
     on_slot <- !is.na(d$.meastype) & d$.meastype == slots$id[k]
@@ -279,20 +394,10 @@ add_measure_filter_cols <- function(d, slots) {
       d[[col]][on_slot] <- if (is.numeric(d$.value)) d$.value[on_slot] else
         suppressWarnings(as.numeric(trimws(as.character(d$.value[on_slot]))))
     }
-    # Values that do not count as present are blank, so filters see only counted values (e.g. a weight
-    # of 0 under "positive numbers only" does not make a visit pass m1_filter 0-10)
+    # Values that do not count as present are blank, so filters see only counted values
     d[[col]][on_slot & !d$.present] <- NA
   }
   d
-}
-
-# Hybrid rule for a measurement filter column: own result on that slot's rows; "any passing row of that slot in
-# the same visit" on the other rows.
-measure_filter_keep <- function(d, keep, param_value) {
-  is_param <- d$.meastype == param_value & !is.na(d$.meastype)
-  visit_key <- paste(d$subjid, d$visit_id, sep = "\r")
-  passing_visits <- unique(visit_key[is_param & keep])
-  ifelse(is_param, keep, visit_key %in% passing_visits)
 }
 
 # Keep rows of `d` that satisfy the parsed filter expression `tree`;
@@ -354,20 +459,15 @@ apply_filters <- function(d, settings, tree) {
     }
     
     keep[is.na(keep)] <- FALSE
-    if (colname %in% names(slot_filter_cols) && ".meastype" %in% names(d)) {
-      param_value <- slot_filter_cols[[colname]]
-      # "Missing" on other rows means the visit has no non-missing value of that slot
-      keep <- if (filter_type == "missing")
-        !measure_filter_keep(d, !is.na(x), param_value) | (d$.meastype %in% param_value & is.na(x))
-      else measure_filter_keep(d, keep, param_value)
-    }
+    # A measurement filter column applies only to its own slot's rows; on other rows the result is NA
+    if (colname %in% names(slot_filter_cols)) keep[!d$.meastype %in% slot_filter_cols[[colname]]] <- NA
     filter_results[[i]] <- keep
     
   }
   
   names(filter_results) <- names(settings)
   final_keep <- boolean_eval(tree, filter_results)
-  final_keep[is.na(final_keep)] <- FALSE
+  final_keep[is.na(final_keep)] <- TRUE  # no filter applies to this row
   d[final_keep, , drop = FALSE]
 }
 
@@ -488,6 +588,7 @@ info_block <- function(id, title, tab, ...) {
 ui <- fluidPage(
   
   tags$head(
+    tags$link(rel = "icon", type = "image/png", href = "coavail-favicon-64px.png"),
     tags$style(HTML("
 
       body {
@@ -693,7 +794,7 @@ ui <- fluidPage(
   ),
   
   
-  titlePanel("CoAvail", windowTitle = "CoAvail"),
+  titlePanel(tags$img(src = "coavail-logo.svg", alt = "CoAvail", height = "58"), windowTitle = "CoAvail"),
 
   tabsetPanel(
     id = "main_tabs",
@@ -720,7 +821,9 @@ ui <- fluidPage(
           )),
         tags$li(span(class = "lead-tab3", "Switch to Tab 3 (Explore availability)."),
           tags$ol(type = "a",
-            tags$li("Select which measurement types a counted visit is required to have. ", info_link("info-required")),
+            tags$li("For each measurement, choose Require (every counted visit must have it), Stratify (compare visits with and without it) or Neither. ",
+                    info_link("info-required", "Additional info: Require"), " · ",
+                    info_link("info-stratifiers", "Additional info: Stratify")),
             tags$li("Adjust age (or time from event) display settings."),
             tags$li("If desired, set filters and stratifiers (see #3, #4, and the 'Further information' section for more details)."),
             tags$li("Click the 'Apply all settings below' button to view the histogram and tables. Click the button again after any change in settings.")
@@ -728,13 +831,13 @@ ui <- fluidPage(
         tags$li(tags$details(class = "step-collapse",
           tags$summary(span(class = "lead-tab3", "Selecting filters")),
           tags$ol(type = "a",
-            tags$li("Add all filters you may want to combine. Each filter will be assigned a letter."),
+            tags$li("Add all filters you may want to combine. Each filter will be assigned a letter. To filter on a measurement value, choose its m*_filter variable (for example, m1_filter for Measurement 1)."),
             tags$li("In the filter expression box, use a Boolean expression (with AND, OR, NOT, and parentheses) to assign your desired filter combination. Changes take effect when you click 'Apply all settings below'. ", info_link("info-filters"))
           ))),
         tags$li(tags$details(class = "step-collapse",
           tags$summary(span(class = "lead-tab3", "Selecting stratifiers")),
           tags$ol(type = "a",
-            tags$li("You can select one primary stratifier. In the histogram, stratification will be shown as stacked bars."),
+            tags$li("You can select one primary stratifier. In the histogram, stratification will be shown as stacked bars. For figures printed in grayscale, you can add lines and dots to the bars. If any measurement is set to Stratify, the primary stratifier is filled in automatically."),
             tags$li("You can select up to two secondary stratifiers. These stratifications will not show in the histogram or main table. Cross-stratified results will show in the multi-stratified table. ", info_link("info-stratifiers"))
           ))),
         tags$li(tags$details(class = "step-collapse",
@@ -748,8 +851,8 @@ ui <- fluidPage(
         tags$li(tags$details(class = "step-collapse",
           tags$summary(span(class = "lead-tab3", "Exporting results")),
           tags$ol(type = "a",
-            tags$li("'Export Histogram' saves the histogram as a PNG or JPEG file. The figure shows the primary stratifier in its title and legend, and a caption lists the required measurement types, the filter expression and the filter definitions."),
-            tags$li("'Export Summary Table' saves an Excel file with sheets for Visit Summary, Visits per Patient and Multi-Stratified, plus a Metadata sheet. The Metadata sheet lists the filename, filter expression, filter definitions, primary and secondary stratifiers, and required measurement types.")
+            tags$li("'Export Histogram' saves the histogram as a PNG or JPEG file. The figure shows the primary stratifier in its title and legend, and a caption lists the required measurement types, any measurements stratified by presence, the filter expression and the filter definitions."),
+            tags$li("'Export Summary Table' saves an Excel file set up for analysis, with plain numbers and one value per column. It has sheets for Visit Summary, Visits per Patient and (if a secondary stratifier is selected) Multi-Stratified, plus a Metadata sheet. The Metadata sheet lists the filename, filter expression, filter definitions, primary and secondary stratifiers, required measurement types, and measurements stratified by presence.")
           )))
       ),
       actionButton("go_tab2", "Next: go to Tab 2 (Load & map data)", class = "next-step-button",
@@ -779,20 +882,24 @@ ui <- fluidPage(
         p("'Counts as present' sets which values count for each measurement. Positive numbers only (the default): blank, non-numeric, zero and negative values are not counted. Any number: zero and negative numbers also count. Any non-blank value: text also counts; blank, NA, N/A, '.', NULL and Missing do not (upper or lower case). For the two number settings, values must be numbers: use a period for decimals and remove units or other text.")),
 
       info_block("info-required", "2. What does 'required' mean?", "tab3",
-        p("To be counted, a visit must have at least one eligible value for every measurement type checked under 'Measurements required'. Which values are eligible is set by 'Counts as present' on Tab 2 (see 1. Measurements); with the default, blank, N/A, non-numeric, zero and negative values are not eligible."),
+        p("To be counted, a visit must have at least one eligible value for every measurement type set to Require under 'Measurements required'. After mapping, every measurement starts as Require; change any that a visit does not need to Stratify or Neither. Which values are eligible is set by 'Counts as present' on Tab 2 (see 1. Measurements); with the default, blank, N/A, non-numeric, zero and negative values are not eligible."),
         p("A visit can have more than one value for a measurement type. A visit with multiple values for one measurement type is counted only once in the histogram and in the visit columns of the table. A separate column counts all measurement values.")),
 
       info_block("info-filters", "3. Filters", "tab3",
         p("To apply filters, you must first enter and configure each desired filter. Entered filters will receive a letter. A filter is enabled unless its type is set to 'Disable filter'. By default, all enabled filters will be combined with AND. You can modify this in the expression box using Boolean combinations with AND, OR, NOT, and parentheses. NOT is applied before AND, and AND before OR. An explicit expression must refer to enabled filters only; filters it leaves out are not used. Filters apply to each row, so a filter on age can drop some days of a multi-day visit; the visit is still counted if its remaining rows have every required measurement type."),
         p("Range filters include both endpoints. Missing values do not satisfy a range or categorical filter. To also keep rows where the variable is missing, add a Missing Only filter on the same variable and combine the two with OR (for example, A OR B). This works for both range and categorical filters. NOT reverses the filter result, so NOT keeps rows where that filter's variable is missing, unless another filter joined by AND excludes them."),
-        p("Filtering on a measurement value requires a special filter to avoid interfering with the required measurement type evaluation. To filter on a measurement value, use the m1_filter to m5_filter column that the app adds for each mapped measurement (m1_filter for Measurement 1, and so on). For example, if Measurement 1 is weight in kg, m1_filter from 0 to 10 keeps weights from 0 to 10 kg, and keeps a visit's other measurements if that visit has at least one weight from 0 to 10 kg. Weights outside the range are dropped. For a measurement set to count any non-blank value, its filter column holds text and is a categorical filter. Values that do not count as present (see 1. Measurements) are blank in these columns, so filters see only counted values; for example, with 'Positive numbers only', a weight of 0 is blank in m1_filter and counts as missing for a Missing Only filter. These columns cannot be used as stratifiers."),
+        p("To filter on a measurement value, use its m*_filter variable. The app adds one for each mapped measurement, where * is the measurement number on Tab 2: m1_filter holds the values of Measurement 1, m2_filter the values of Measurement 2, and so on up to m5_filter. A filter on an m*_filter variable applies only to that measurement: values that do not pass are dropped, and other measurements at the same visit are not affected. For example, if Measurement 1 is weight in kg, m1_filter from 0 to 10 drops weights above 10 kg and keeps all heights. A visit left with no weight is then not counted if weight is set to Require, and is counted in 'Weight-N' if weight is set to Stratify. If weight is set to Neither, the filter has no effect on the results."),
+        p("For a measurement set to count any non-blank value, the m*_filter variable holds text and is a categorical filter. Values that do not count as present (see 1. Measurements) are blank in the m*_filter variables. In an expression with other filters, filters based on m*_filter variables are ignored for rows of other measurements. The m*_filter variables cannot be used as stratifiers."),
         tags$b("Example 1"),
         p("Girls under 5 years: filter A = age_years from 0 to 5; filter B = sex, value 1. Leave the expression blank (A AND B)."),
         tags$b("Example 2"),
         p("Patients under 5 years with a chronic condition, counting only measurements marked Include, at visits that are not acute. Filter A = age_years from 0 to 5; filter B = chronic_condition, value yes; filter C = bin_exclude, value Include; filter D = visit_type, value acute. Expression: A AND B AND C AND NOT D. NOT D also keeps rows where visit_type is missing.")),
 
       info_block("info-stratifiers", "4. Stratifiers", "tab3",
-        p("The primary stratifier splits the histogram and the availability summary. Secondary stratifiers (up to 2) affect only the multi-stratified table. Use categorical/binary for discrete groups, including two-level variables. A continuous stratifier needs a cutpoint. The histogram can show up to 8 groups. A stratifier must have one value per visit. Blank values are ignored, so a visit with a value on some rows and blanks on others takes that value. If a visit has more than one value, the app stops with a message; use that variable as a filter instead."))
+        p("The primary stratifier splits the histogram and the availability summary. Secondary stratifiers (up to 2) affect only the multi-stratified table. Use categorical/binary for discrete groups, including two-level variables. A continuous stratifier needs a cutpoint and cannot have multiple cutpoints. The histogram can show up to 8 groups. A stratifier must have the same value (or be missing) for all rows of the same visit. If a visit has more than one value, the app stops with a message; consider using that variable as a filter instead."),
+        p(tags$b("Percentages."), " In both the Visit Availability Summary table and the multi-stratified table, each percentage is out of the total in the Overall row. Visit percentages add up to 100% (apart from rounding). Patient percentages can add up to more than 100%, because a patient can have visits in more than one group; for example, a patient with a height at some visits but not others is counted in both 'Height-Y' and 'Height-N'."),
+        p(tags$b("Stratifying by the presence of a measurement."), " Set up to 2 measurements to Stratify to split the counted visits by whether they also have those measurements, for example 'Height-Y' and 'Height-N'. At least one other measurement must be set to Require. Only visits with every required measurement are counted, so the visits in the groups add up to the overall total, and a group with no visits is shown as 0. 'Total Measurements' counts the required measurements only. While any measurement is set to Stratify, these groups are the primary stratifier; no other primary stratifier can be set, but secondary stratifiers still work."),
+        p("A measurement is present under the same rule as Require: its value must count as present and must not be removed by a filter. For example, if a height is removed by a filter on bin_exclude or on its m*_filter variable (see 3. Filters), and the visit still has every required measurement, the visit is counted in 'Height-N'."))
     ),
 
     # =============== TAB 2: Load & map data ===============
@@ -960,13 +1067,10 @@ ui <- fluidPage(
 
           h4("Measurements required"),
 
-          checkboxGroupInput(
-            "histogram_params",
-            span(class = "required-label", "Each counted visit is required to have:"),
-            # Choices are replaced with the mapped measurements' labels at Apply Mapping
-            choices = c("Weight" = "m1", "Height" = "m2"),
-            selected = c("m1", "m2")
-          ),
+          p(class = "required-label", tags$b("Require:"), " each counted visit must have it. ", tags$b("Stratify:"),
+            " compare visits with and without it (up to 2). ", tags$b("Neither:"), " not used."),
+          # One Require / Stratify / Neither row per mapped measurement
+          div(class = "compact-settings", uiOutput("measure_role_controls")),
 
           hr(),
 
@@ -1010,7 +1114,7 @@ ui <- fluidPage(
           ),
 
           div(
-            class = "sidebar-step", title = "Click 'Add Filter' once for each filter. For each one, choose a variable and a filter type (Categorical/Binary, Continuous, Not Missing, Missing Only), then the values to keep. Filters are lettered A, B, C... in the order they are added.",
+            class = "sidebar-step", title = "Click 'Add Filter' once for each filter. For each one, choose a variable and a filter type (Categorical/Binary, Continuous, Not Missing, Missing Only), then the values to keep. To filter on a measurement value, choose its m*_filter variable (for example, m1_filter for Measurement 1). Filters are lettered A, B, C... in the order they are added.",
             "1. Add all filters you may want to use", icon("circle-question", class = "help-icon")
           ),
 
@@ -1039,7 +1143,10 @@ ui <- fluidPage(
 
           h4("Primary Stratifier"),
 
-          uiOutput("dynamic_stratifiers"),
+          # Hidden, not removed, while a measurement is set to Stratify, so the user's own choices are kept
+          conditionalPanel("!output.presence_on", uiOutput("dynamic_stratifiers")),
+          conditionalPanel("output.presence_on", uiOutput("presence_note")),
+          checkboxInput("bar_marks", "Add lines and dots to the histogram bars", value = FALSE),
 
           br(),
 
@@ -1152,6 +1259,7 @@ server <- function(input, output, session) {
   applied_presentation <- reactiveVal(
     list(
       params = c("m1", "m2"),
+      presence = character(0),  # measurements set to Stratify
       age_axis_unit = "years",
       hist_binwidth = 1,
       x_axis_frequency = 5
@@ -1192,6 +1300,42 @@ server <- function(input, output, session) {
     make_slots(codes, by_slot("meas_label_"), by_slot("meas_mode_"))
   })
   mapped_slots <- reactiveVal(NULL)
+
+  # Require / Stratify / Neither for each mapped measurement as currently set on Tab 3 (before Apply)
+  measure_roles <- reactive({
+    ids <- as.character(mapped_slots()$id)
+    vapply(setNames(ids, ids), function(id) input[[paste0("role_", id)]] %||% "neither", character(1))
+  })
+  pending_presence <- reactive(names(which(measure_roles() == "stratify")))
+
+  # Every Apply Mapping redraws the rows with all measurements set to Require
+  output$measure_role_controls <- renderUI({
+    req(analysis_dat())
+    s <- isolate(mapped_slots())
+    lapply(seq_len(nrow(s)), function(k)
+      radioButtons(paste0("role_", s$id[k]), s$label[k], choices = measure_roles_choices, selected = "require",
+                   inline = TRUE))
+  })
+
+  # While a measurement is set to Stratify, the presence groups replace the user's primary stratifier
+  presence_on <- reactiveVal(FALSE)
+  observe(presence_on(length(pending_presence()) > 0))
+  output$presence_on <- reactive(presence_on())
+  outputOptions(output, "presence_on", suspendWhenHidden = FALSE)
+  set_aside_text <- function(col) paste0("Your primary stratifier '", col, "' is set aside while a measurement is set to ",
+                                         "Stratify. It comes back when none is.")
+  observeEvent(presence_on(), {
+    s <- stratifier()
+    if (is.null(s)) return()
+    showNotification(if (presence_on()) set_aside_text(s$col) else
+      paste0("Your primary stratifier '", s$col, "' is back. Click Apply to use it."), type = "message", duration = 10)
+  }, ignoreInit = TRUE)
+  output$presence_note <- renderUI({
+    req(presence_on())
+    s <- stratifier()
+    tagList(p("Filled in automatically: ", tags$b(presence_name(pending_presence(), mapped_slots()))),
+            if (!is.null(s)) helpText(set_aside_text(s$col)))
+  })
 
   # Columns currently picked in the mapping dropdowns, named by role (updates live, before Apply Mapping)
   mapped_roles <- reactive({
@@ -1272,6 +1416,12 @@ server <- function(input, output, session) {
     table_stratifiers(list())
     applied_table_stratifiers(list())
 
+    # Stratify goes back to Neither; Require is not a filter or stratifier, so it stays
+    for (id in pending_presence()) updateRadioButtons(session, paste0("role_", id), selected = "neither")
+    p <- applied_presentation()
+    p$presence <- character(0)
+    applied_presentation(p)
+
   })
   
   
@@ -1288,8 +1438,13 @@ server <- function(input, output, session) {
     
   })
   
+  # Applied presence stratification: measurement ids (none if not in use)
+  applied_presence <- reactive(applied_presentation()$presence)
+
   active_stratifier <- reactive({
-    
+
+    if (length(applied_presence())) return(presence_name(applied_presence(), mapped_slots()))
+
     settings <- applied_stratifier()
     
     if (is.null(settings)) {
@@ -1501,7 +1656,8 @@ server <- function(input, output, session) {
   })
   
   
-  multi_stratified_table <- reactive({
+  # Multi-stratified results: stratum columns and numbers; NULL if nothing is stratified
+  multi_stratified_numbers <- reactive({
     d <- visit_records()
     primary <- active_stratifier()
     specs <- applied_table_stratifiers()
@@ -1533,34 +1689,34 @@ server <- function(input, output, session) {
       cols <- c(cols, col)
     }
     if (!length(cols)) return(NULL)
-    overall <- summary_for_visits(d)
-    overall[cols] <- "Overall"
-    groups <- d %>% group_by(across(all_of(cols))) %>% group_split()
-    rows <- lapply(groups, function(ds) {
-      bind_cols(ds[1, cols, drop = FALSE], summary_for_visits(ds))
-    })
-    rows <- bind_rows(rows)
-    # Same stratum order as the primary table: numeric, "< x" before "≥ x", Missing last.
+    groups <- distinct(as.data.frame(d)[cols])
+    # Every presence group is listed for each combination of secondary strata, with 0 if it has no visits
+    if (length(applied_presence()))
+      groups <- distinct(merge(setNames(data.frame(stratum_levels()), primary), groups[cols[-1]], by = NULL))
+    # Same stratum order as the primary table: numeric, "< x" before "≥ x", Missing last; presence groups in fixed order.
     ord <- do.call(order, lapply(cols, function(cl) {
-      v <- as.character(rows[[cl]])
-      match(v, order_strata(v))
+      v <- as.character(groups[[cl]])
+      match(v, if (identical(cl, primary)) stratum_levels() else order_strata(v))
     }))
-    bind_rows(overall, rows[ord, , drop = FALSE]) %>% relocate(all_of(cols), .before = 1)
+    groups <- groups[ord, , drop = FALSE]
+    rows <- lapply(seq_len(nrow(groups)), function(i)
+      summary_for_visits(semi_join(d, groups[i, , drop = FALSE], by = cols)))
+    overall <- setNames(as.data.frame(as.list(rep("Overall", length(cols)))), cols)
+    list(strata = bind_rows(overall, mutate(groups, across(everything(), as.character))),
+         numbers = add_pct(bind_rows(summary_for_visits(d), rows)))
   })
-  
+
+  multi_stratified_table <- reactive({
+    m <- multi_stratified_numbers()
+    if (is.null(m)) return(NULL)
+    cbind(m$strata, display_summary(m$numbers))
+  })
+
   output$multi_strat_summary <- renderDT({
     
     req(multi_stratified_table())
     
-    datatable(
-      multi_stratified_table(),
-      rownames = FALSE,
-      options = list(
-        pageLength = 100,
-        scrollX = TRUE,
-        dom = "t"
-      )
-    )
+    summary_datatable(multi_stratified_table())
     
   })
   observeEvent(input$add_stratifier, {
@@ -1815,7 +1971,9 @@ server <- function(input, output, session) {
       positive <- function(v) length(v) == 1 && is.numeric(v) && is.finite(v) && v > 0
       if (!positive(input$hist_binwidth)) stop("Bar width must be a number greater than 0.")
       if (!positive(input$x_axis_frequency)) stop("Axis label spacing must be a number greater than 0.")
-      s <- stratifier()
+      problem <- roles_problem(measure_roles())
+      if (!is.null(problem)) stop(problem)
+      s <- if (length(pending_presence())) NULL else stratifier()
       if (!is.null(s) && !is_continuous_strat() && s$col %in% names(strat_data())) {
         n_lev <- length(unique(na.omit(as.character(strat_data()[[s$col]]))))
         if (n_lev > 20) stop(paste0("Primary stratifier '", s$col, "' has ", comma(n_lev), " values; a categorical ",
@@ -1831,10 +1989,12 @@ server <- function(input, output, session) {
     apply_error(NULL)
     applied_presentation(
       list(
-        params = input$histogram_params,
+        params = names(which(measure_roles() == "require")),
+        presence = pending_presence(),
         age_axis_unit = input$age_axis_unit,
         hist_binwidth = input$hist_binwidth,
-        x_axis_frequency = input$x_axis_frequency
+        x_axis_frequency = input$x_axis_frequency,
+        bar_marks = isTRUE(input$bar_marks)
       )
     )
     applied_filters(enabled)
@@ -1843,10 +2003,10 @@ server <- function(input, output, session) {
       isolate(table_stratifiers())
     )
     
-    settings <- stratifier()
-    
+    settings <- if (length(pending_presence())) NULL else stratifier()
+
     if (is.null(settings)) {
-      
+
       applied_stratifier(NULL)
       
     } else {
@@ -2124,13 +2284,10 @@ server <- function(input, output, session) {
   observeEvent(input$apply_mapping, {
     req(analysis_dat())
     showNotification("Mapping applied successfully.", type = "message")
-    # After mapping, "Measurements required" lists the mapped measurements; start with slots 1 and 2 (or the first mapped one)
-    s <- mapped_slots()
-    start <- intersect(c("m1", "m2"), s$id)
-    if (!length(start)) start <- s$id[1]
-    updateCheckboxGroupInput(session, "histogram_params", choices = setNames(s$id, s$label), selected = start)
+    # Every mapped measurement starts as Require (the rows are redrawn by measure_role_controls)
     p <- applied_presentation()
-    p$params <- start
+    p$params <- mapped_slots()$id
+    p$presence <- character(0)
     applied_presentation(p)
     if (nzchar(input$visit_id_col %||% "")) {
       note <- visit_id_span_note(analysis_dat())
@@ -2282,6 +2439,20 @@ server <- function(input, output, session) {
   output$has_secondary_strat <- reactive(length(applied_table_stratifiers()) > 0)
   outputOptions(output, "has_secondary_strat", suspendWhenHidden = FALSE)
 
+  # Sheets of the Excel file: analysis-ready tables starting at row 1, then Metadata
+  export_sheets <- function() {
+    main <- stratified_numbers()
+    sheets <- list("Visit Summary" = export_table(main$strata, main$numbers),
+                   "Visits per Patient" = visit_count_numbers())
+    if (length(applied_table_stratifiers())) {
+      multi <- multi_stratified_numbers()
+      # A short name for the presence column; Metadata lists the measurements
+      if (length(applied_presence())) names(multi$strata)[1] <- "presence"
+      sheets[["Multi-Stratified"]] <- export_table(multi$strata, multi$numbers)
+    }
+    c(sheets, list("Metadata" = metadata_table()))
+  }
+
   output$download_strat_table <- downloadHandler(
     
     filename = function() {
@@ -2290,75 +2461,8 @@ server <- function(input, output, session) {
     
     content = function(file) {
       
-      wb <- openxlsx::createWorkbook()
-      # Each table sheet starts with a title row naming the required measures; the table starts at row 3
-      excel_title <- paste0("Measurements required: ", required_label(applied_presentation()$params, mapped_slots()))
-      
-      # Sheet 1: Main table shown on screen
-      # Includes filtered data and primary stratification, if applied
-      openxlsx::addWorksheet(wb, "Visit Summary")
-      
-      main_table <- stratified_table()
-      
-      if (is.null(main_table)) {
-        main_table <- data.frame()
-      }
-      
-      openxlsx::writeData(wb, sheet = "Visit Summary", x = excel_title, startRow = 1)
-      openxlsx::writeData(
-        wb,
-        sheet = "Visit Summary",
-        x = main_table,
-        startRow = 3
-      )
-      
-      
-      # Sheet 2: Visits per patient N(%)
-      openxlsx::addWorksheet(wb, "Visits per Patient")
-      
-      visit_table <- visit_count_table()
-      
-      if (is.null(visit_table)) {
-        visit_table <- data.frame()
-      }
-      
-      openxlsx::writeData(wb, sheet = "Visits per Patient", x = excel_title, startRow = 1)
-      openxlsx::writeData(
-        wb,
-        sheet = "Visits per Patient",
-        x = visit_table,
-        startRow = 3
-      )
-      
-      
-      # Sheet 3: Multi-stratified table
-      openxlsx::addWorksheet(wb, "Multi-Stratified")
-      
-      multi_table <- multi_stratified_table()
-      
-      if (is.null(multi_table)) {
-        multi_table <- data.frame()
-      }
-      
-      openxlsx::writeData(wb, sheet = "Multi-Stratified", x = excel_title, startRow = 1)
-      openxlsx::writeData(
-        wb,
-        sheet = "Multi-Stratified",
-        x = multi_table,
-        startRow = 3
-      )
-      
-      
-      openxlsx::addWorksheet(wb, "Metadata")
-      openxlsx::writeData(wb, "Metadata", metadata_table())
-      
-      # Save workbook
-      openxlsx::saveWorkbook(
-        wb,
-        file,
-        overwrite = TRUE
-      )
-      
+      writexl::write_xlsx(export_sheets(), file)
+
     }
   )
   
@@ -2456,6 +2560,7 @@ server <- function(input, output, session) {
   plot_caption <- reactive({
     m <- metadata_table()
     items <- c("Measurements required", "Filter expression", "Filter definitions")
+    if (length(applied_presence())) items <- append(items, "Stratified by presence of", after = 1)
     lines <- paste0(items, ": ", m$Value[match(items, m$Item)])
     paste(strwrap(lines, 110, exdent = 4), collapse = "\n")
   })
@@ -2463,7 +2568,7 @@ server <- function(input, output, session) {
   # Why nothing is shown: no measure ticked, a required measure with no usable rows, or the settings
   empty_message <- reactive({
     params <- applied_presentation()$params
-    if (!length(params)) return("Tick at least one measurement type under 'Measurements required', then click 'Apply all settings below'.")
+    if (!length(params)) return("Set at least one measurement to Require under 'Measurements required', then click 'Apply all settings below'.")
     d <- analysis_dat()
     have <- unique(d$.meastype[d$.present])
     missing <- setdiff(params, have)
@@ -2472,7 +2577,9 @@ server <- function(input, output, session) {
       return(paste0("No rows are mapped to ", what, ". Check the ", what, " measurement type value (or column) and ",
                     "'Counts as present' on Tab 2."))
     }
-    "No visits meet the current settings. Check 'Measurements required', the filters, and the measurements mapped on Tab 2."
+    paste0("No visits meet the current settings. ",
+           if (length(params) > 1) "No visit may have every required measurement; try changing some to Neither. ",
+           "Check 'Measurements required', the filters, and the measurements mapped on Tab 2.")
   })
 
   stratified_plot_obj <- reactive({
@@ -2532,10 +2639,10 @@ server <- function(input, output, session) {
       transmute(age_plot = .visit_age / age_div, group = .strat_group)
 
     n_groups <- n_distinct(plot_dat$group)
-    if (n_groups > length(okabe_ito)) {
+    if (n_groups > length(strat_colors)) {
       # Too many groups to color: draw all visits in one color and say why (the table still shows every stratum)
-      msg <- paste0("The histogram can show up to ", length(okabe_ito), " groups, but '", strat_col,
-                    "' has ", n_groups, ", so it is shown without groups. Choose up to ", length(okabe_ito),
+      msg <- paste0("The histogram can show up to ", length(strat_colors), " groups, but '", strat_col,
+                    "' has ", n_groups, ", so it is shown without groups. Choose up to ", length(strat_colors),
                     " levels of the primary stratifier, or use a cutpoint for a continuous variable.")
       return(
         ggplot(plot_dat, aes(x = age_plot)) +
@@ -2548,9 +2655,12 @@ server <- function(input, output, session) {
           theme(plot.title = element_text(face = "bold"))
       )
     }
-    plot_dat$group <- factor(plot_dat$group, levels = order_strata(plot_dat$group))
+    # Each group keeps its color, and stays in the legend, even if a presence group has no visits
+    group_levels <- if (length(applied_presence())) stratum_levels() else order_strata(plot_dat$group)
+    plot_dat$group <- factor(plot_dat$group, levels = group_levels)
 
-    plot_title <- paste0("All Levels of ", strat_col)
+    plot_title <- if (length(applied_presence())) paste0("By ", sub("^P", "p", strat_col)) else
+      paste0("All Levels of ", strat_col)
     
     ggplot(
       plot_dat,
@@ -2559,11 +2669,15 @@ server <- function(input, output, session) {
         fill = group
       )
     ) +
-      geom_histogram(
+      # Black outlines keep the groups apart in grayscale; empty bars are dropped so they leave no line at 0
+      stat_bin(
+        geom = if (isTRUE(presentation$bar_marks)) GeomMarkedBar else "bar",
         binwidth = presentation$hist_binwidth,
         position = "stack",
-        color = "white",
-        linewidth = 0.2
+        color = "black",
+        linewidth = 0.3,
+        drop = "all",
+        show.legend = TRUE
       ) +
       scale_x_continuous(
         breaks = scales::breaks_width(
@@ -2571,7 +2685,8 @@ server <- function(input, output, session) {
         )
       ) +
       scale_fill_manual(
-        values = okabe_ito_values(n_distinct(plot_dat$group))
+        values = setNames(strat_color_values(length(group_levels)), group_levels),
+        drop = FALSE
       ) +
       labs(
         title = paste0(plot_title, " (Visits)"),
@@ -2584,8 +2699,13 @@ server <- function(input, output, session) {
       theme(
         legend.position = "bottom",
         plot.title = element_text(face = "bold")
+      ) +
+      # Presence group names are long: title above the keys, at most 2 groups per row
+      if (length(applied_presence())) list(
+        guides(fill = guide_legend(ncol = 2)),
+        theme(legend.title.position = "top", legend.byrow = TRUE)
       )
-    
+
   })
   
   
@@ -2638,13 +2758,14 @@ server <- function(input, output, session) {
     secondary <- applied_table_stratifiers()
     data.frame(
       Item = c("Filename", "Filter expression", "Filter definitions", "Primary stratifier", "Secondary stratifiers",
-               "Measurements required", "Measurement definitions"),
+               "Measurements required", "Stratified by presence of", "Measurement definitions"),
       Value = c(mapped_filename(),
                 if (is.null(tree)) "None" else boolean_label(tree),
                 if (length(filters)) paste(vapply(filters, describe_filter, character(1)), collapse = "; ") else "None",
-                describe_strat(applied_stratifier()),
+                if (length(applied_presence())) active_stratifier() else describe_strat(applied_stratifier()),
                 if (length(secondary)) paste(vapply(secondary, function(spec) { spec$levels <- NULL; describe_strat(spec) }, character(1)), collapse = "; ") else "None",
                 required_label(applied_presentation()$params, mapped_slots()),
+                if (length(applied_presence())) paste(slot_label(applied_presence(), mapped_slots()), collapse = ", ") else "None",
                 slot_definitions(mapped_slots())),
       stringsAsFactors = FALSE)
   })
@@ -2680,7 +2801,9 @@ server <- function(input, output, session) {
     validate(need(is.null(msg), msg))
     d <- q %>% distinct(subjid, visit_id) %>%
       inner_join(visit_start_ages(analysis_dat()), by = c("subjid", "visit_id"))
-    if (!is.null(settings)) {
+    if (length(applied_presence())) {
+      d$.strat_group <- presence_groups(d, filtered_dat(), applied_presence(), mapped_slots())
+    } else if (!is.null(settings)) {
       d <- set_visit_value(d, q, settings$col)
       x <- d[[settings$col]]
       if (isTRUE(settings$continuous)) {
@@ -2704,56 +2827,60 @@ server <- function(input, output, session) {
     d
   })
   
+  # Primary strata in display order. Presence groups are all listed, including any with no visits.
+  stratum_levels <- reactive({
+    if (length(applied_presence())) presence_levels(applied_presence(), mapped_slots())
+    else order_strata(visit_records()$.strat_group)
+  })
+
   histogram_data <- reactive({
     semi_join(qualifying_data(), visit_records(), by = c("subjid", "visit_id"))
   })
   
   summary_for_visits <- function(visits) {
-    make_summary_table(semi_join(histogram_data(), visits,
-                                 by = c("subjid", "visit_id")), applied_presentation()$params)
+    summary_numbers(semi_join(histogram_data(), visits,
+                              by = c("subjid", "visit_id")), applied_presentation()$params)
   }
-  
-  stratified_table <- reactive({
+
+  # Primary table: stratum columns and numbers, Overall first
+  stratified_numbers <- reactive({
     d <- visit_records()
     col <- active_stratifier()
-    if (is.null(col)) return(summary_for_visits(d) %>% mutate(Stratum = "Overall", .before = 1))
-    overall <- summary_for_visits(d) %>%
-      mutate(Stratum = "Overall", .before = 1)
-    groups <- lapply(order_strata(d$.strat_group), function(g) {
-      summary_for_visits(filter(d, .strat_group == g)) %>%
-        mutate(Stratum = paste0(col, ": ", g), .before = 1)
-    })
-    bind_rows(overall, bind_rows(groups))
+    groups <- if (is.null(col)) character(0) else stratum_levels()
+    rows <- lapply(groups, function(g) summary_for_visits(filter(d, .strat_group == g)))
+    list(strata = data.frame(stratifier = c("Overall", rep(col, length(groups))), stratum = c("Overall", groups)),
+         numbers = add_pct(bind_rows(summary_for_visits(d), rows)))
   })
-  
+
+  stratified_table <- reactive({
+    s <- stratified_numbers()
+    # No percentages without a stratifier. Presence group names ("Height-Y") already say what they are.
+    if (is.null(active_stratifier())) s$numbers <- select(s$numbers, -pct_patients, -pct_visits)
+    label <- if (length(applied_presence())) s$strata$stratum else paste0(s$strata$stratifier, ": ", s$strata$stratum)
+    label[1] <- "Overall"
+    cbind(Stratum = label, display_summary(s$numbers))
+  })
+
+  # Patients with at least 1-5 visits, out of patients with at least one
+  visit_count_numbers <- reactive({
+    n_visits <- visit_records() %>% count(subjid, name = "n_visits") %>% pull(n_visits)
+    n <- vapply(1:5, function(x) sum(n_visits >= x), integer(1))
+    data.frame(min_visits = 1:5, n_patients = n, pct_patients = pct_of(n, length(n_visits)))
+  })
+
   visit_count_table <- reactive({
-    d <- visit_records()
-    counts <- d %>% count(subjid, name = "n_visits")
-    result <- sapply(1:5, function(x) {
-      n <- sum(counts$n_visits >= x)
-      pct <- if (nrow(counts)) 100 * n / nrow(counts) else 0
-      paste0(comma(n), " (", sprintf("%.1f", pct), "%)")
-    })
-    result <- as.data.frame(t(result))
-    names(result) <- paste0("\u2265", 1:5)
+    v <- visit_count_numbers()
+    result <- as.data.frame(as.list(paste0(comma(v$n_patients), " (", sprintf("%.1f", v$pct_patients), "%)")))
+    names(result) <- paste0("≥", v$min_visits)
     result
   })
-  
-  
+
+
   output$visit_summary_stratified <- renderDT({
     
     req(stratified_table())
     
-    datatable(
-      stratified_table(),
-      selection = "single",
-      rownames = FALSE,
-      options = list(
-        pageLength = 100,
-        scrollX = TRUE,
-        dom = "t"
-      )
-    )
+    summary_datatable(stratified_table(), selection = "single")
     
   })
   

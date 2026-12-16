@@ -1,6 +1,6 @@
-# Growth Data Availability Explorer (co-author test version)
+# CoAvail (co-author test version)
 
-**Purpose:** Test version of the Growth Data Availability Explorer, shared with co-authors for feedback before public release.
+**Purpose:** Test version of CoAvail, shared with co-authors for feedback before public release.
 
 **Use the app:** https://growth-data-tools.github.io/meas-avail-beta/
 
